@@ -12,12 +12,12 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
   <!-- Google Analytics 4 (Topographical-Tensors Showcase: G-EBB47ZSN8T) -->
-  <script async src="https://www.googletagmanager.com/gtag/js?id=G-EBB47ZSN8T"></script>
   <script>
     (function () {
       var MEASUREMENT_ID = 'G-EBB47ZSN8T';
       var SITE_SURFACE = 'github_pages_topotensors';
-      var params = new URLSearchParams(window.location.search);
+      var curUrl = new URL(window.location.href);
+      var params = curUrl.searchParams;
       var SHORT_SOURCE_MAP = {
         b:  { source: 'bluesky',    medium: 'social' },
         th: { source: 'threads',    medium: 'social' },
@@ -33,10 +33,14 @@
       };
       var shortCode = (params.get('s') || '').toLowerCase();
       var mapped = SHORT_SOURCE_MAP[shortCode] || null;
-      var campaignSource = params.get('utm_source') || (mapped ? mapped.source : '');
-      var campaignMedium = params.get('utm_medium') || (mapped ? mapped.medium : '');
-      var campaignName = params.get('utm_campaign') || (mapped || params.get('ep') ? 'topotensors_showcase' : '');
       var dispatchEp = params.get('ep') || params.get('utm_content') || (shortCode ? 'bio_' + shortCode : 'direct');
+      if (mapped && !params.get('utm_source')) {
+        curUrl.searchParams.set('utm_source', mapped.source);
+        curUrl.searchParams.set('utm_medium', mapped.medium);
+        if (!params.get('utm_campaign')) curUrl.searchParams.set('utm_campaign', 'topotensors_showcase');
+        if (dispatchEp && !params.get('utm_content')) curUrl.searchParams.set('utm_content', dispatchEp);
+        window.history.replaceState(null, '', curUrl.toString());
+      }
 
       window.GA_MEASUREMENT_ID = MEASUREMENT_ID;
       window.SITE_SURFACE = SITE_SURFACE;
@@ -50,31 +54,22 @@
         site_surface: SITE_SURFACE,
         dispatch_episode: dispatchEp
       });
-
-      var configPayload = {
-        send_page_view: false,
+      gtag('config', MEASUREMENT_ID, {
+        send_page_view: true,
         app_name: 'Topographical-Tensors Showcase',
         site_surface: SITE_SURFACE,
         dispatch_episode: dispatchEp,
         linker: { domains: ["jacobrsullivan.github.io", "ai-ldraw-mixer.vercel.app", "ldraw-core-viewer.vercel.app"], accept_incoming: true }
-      };
-      if (campaignSource) {
-        configPayload.campaign_source = campaignSource;
-        configPayload.campaign_medium = campaignMedium || 'social';
-        configPayload.campaign_name = campaignName || 'topotensors_showcase';
-      }
-      gtag('config', MEASUREMENT_ID, configPayload);
-
-      gtag('event', 'page_view', {
-        site_surface: SITE_SURFACE,
-        dispatch_episode: dispatchEp,
-        page_title: document.title,
-        page_location: window.location.href
       });
       gtag('event', 'pages_showcase_view', {
         site_surface: SITE_SURFACE,
         dispatch_episode: dispatchEp
       });
+
+      var gaScript = document.createElement('script');
+      gaScript.async = true;
+      gaScript.src = 'https://www.googletagmanager.com/gtag/js?id=' + MEASUREMENT_ID;
+      document.head.appendChild(gaScript);
 
       window.showcaseTrack = function (eventName, extra) {
         try {
