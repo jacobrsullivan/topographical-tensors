@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>topographical-tensors (v5.4.1) — Certified 3D Brick Assembly (topo_brick) &amp; Searchless Chess (topo_chess)</title>
+  <meta name="description" content="Geometric discrete planning across SE(3) LDraw brick assembly (16,085 parts, 6-DoF HiGHS static-equilibrium certificates, Gates 1–9D) and Z2-equivariant D3PM Searchless Chess.">
+  <meta property="og:title" content="topographical-tensors (v5.4.1) — topo_brick & topo_chess">
+  <meta property="og:description" content="16,085-part certified 3D LDraw synthesis kernel powering AI-LDRAW-MIXER + 0.905 ms/state D3PM Searchless Chess.">
+  <meta property="og:url" content="https://jacobrsullivan.github.io/topographical-tensors/">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <!-- Google Analytics 4 (Topographical-Tensors Showcase: G-EBB47ZSN8T) -->
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-EBB47ZSN8T"></script>
+  <script>
+    (function () {
+      var MEASUREMENT_ID = 'G-EBB47ZSN8T';
+      var SITE_SURFACE = 'github_pages_topotensors';
+      var params = new URLSearchParams(window.location.search);
+      var SHORT_SOURCE_MAP = {
+        b:  { source: 'bluesky',    medium: 'social' },
+        th: { source: 'threads',    medium: 'social' },
+        yt: { source: 'youtube',    medium: 'social' },
+        ig: { source: 'instagram',  medium: 'social' },
+        tt: { source: 'tiktok',     medium: 'social' },
+        li: { source: 'linkedin',   medium: 'social' },
+        x:  { source: 'x',          medium: 'social' },
+        gh: { source: 'github',     medium: 'repo_homepage' },
+        hn: { source: 'hackernews', medium: 'community' },
+        rd: { source: 'reddit',     medium: 'community' },
+        lb: { source: 'lobsters',   medium: 'community' }
+      };
+      var shortCode = (params.get('s') || '').toLowerCase();
+      var mapped = SHORT_SOURCE_MAP[shortCode] || null;
+      var campaignSource = params.get('utm_source') || (mapped ? mapped.source : '');
+      var campaignMedium = params.get('utm_medium') || (mapped ? mapped.medium : '');
+      var campaignName = params.get('utm_campaign') || (mapped || params.get('ep') ? 'topotensors_showcase' : '');
+      var dispatchEp = params.get('ep') || params.get('utm_content') || (shortCode ? 'bio_' + shortCode : 'direct');
+
+      window.GA_MEASUREMENT_ID = MEASUREMENT_ID;
+      window.SITE_SURFACE = SITE_SURFACE;
+      window.DISPATCH_EPISODE = dispatchEp;
+      window.dataLayer = window.dataLayer || [];
+      function gtag() { window.dataLayer.push(arguments); }
+      window.gtag = gtag;
+
+      gtag('js', new Date());
+      gtag('set', {
+        site_surface: SITE_SURFACE,
+        dispatch_episode: dispatchEp
+      });
+
+      var configPayload = {
+        send_page_view: false,
+        app_name: 'Topographical-Tensors Showcase',
+        site_surface: SITE_SURFACE,
+        dispatch_episode: dispatchEp,
+        linker: { domains: ["jacobrsullivan.github.io", "ai-ldraw-mixer.vercel.app", "ldraw-core-viewer.vercel.app"], accept_incoming: true }
+      };
+      if (campaignSource) {
+        configPayload.campaign_source = campaignSource;
+        configPayload.campaign_medium = campaignMedium || 'social';
+        configPayload.campaign_name = campaignName || 'topotensors_showcase';
+      }
+      gtag('config', MEASUREMENT_ID, configPayload);
+
+      gtag('event', 'page_view', {
+        site_surface: SITE_SURFACE,
+        dispatch_episode: dispatchEp,
+        page_title: document.title,
+        page_location: window.location.href
+      });
+      gtag('event', 'pages_showcase_view', {
+        site_surface: SITE_SURFACE,
+        dispatch_episode: dispatchEp
+      });
+
+      window.showcaseTrack = function (eventName, extra) {
+        try {
+          var payload = Object.assign({
+            site_surface: SITE_SURFACE,
+            dispatch_episode: dispatchEp
+          }, extra || {});
+          gtag('event', eventName, payload);
+        } catch (_err) {}
+      };
+
+      document.addEventListener('DOMContentLoaded', function () {
+        document.querySelectorAll('[data-track]').forEach(function (el) {
+          el.addEventListener('click', function () {
+            var ev = el.getAttribute('data-track');
+            var extra = {
+              action_label: el.getAttribute('data-label') || ''
+            };
+            ['paper_id', 'repro_tier', 'work_package', 'domain_module', 'gate_id'].forEach(function (attr) {
+              var val = el.getAttribute('data-' + attr.replace('_', '-'));
+              if (val) extra[attr] = val;
+            });
+            window.showcaseTrack(ev, extra);
+          });
+        });
+        document.querySelectorAll('[data-copy-cmd]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var cmd = btn.getAttribute('data-copy-cmd') || '';
+            var label = btn.getAttribute('data-label') || 'copy_cmd';
+            var tier = btn.getAttribute('data-repro-tier') || '';
+            if (navigator.clipboard && cmd) {
+              navigator.clipboard.writeText(cmd);
+            }
+            var orig = btn.textContent;
+            btn.textContent = 'Copied ✓';
+            setTimeout(function () { btn.textContent = orig; }, 1600);
+            var payload = { action_label: label };
+            if (tier) payload.repro_tier = tier;
+            window.showcaseTrack('verify_cmd_copy', payload);
+          });
+        });
+      });
+    })();
+  </script>
+
+  <style>
+    :root {
+      --bg-0: #070b14;
+      --bg-1: #0d1424;
+      --bg-card: #121c31;
+      --bg-card-hover: #182542;
+      --border: #223254;
+      --text-0: #f1f5f9;
+      --text-1: #cbd5e1;
+      --text-2: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #2dd4bf;
+      --amber: #fbbf24;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 15% 0%, #11203d 0%, var(--bg-0) 55%);
+      color: var(--text-0);
+      font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      line-height: 1.6;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 36px 24px 80px; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 12px; padding-bottom: 24px; border-bottom: 1px solid var(--border);
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-family: 'Space Mono', monospace; font-size: 12px; letter-spacing: 0.06em;
+      text-transform: uppercase; padding: 6px 12px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12); color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+    }
+    .badge.teal { background: rgba(45, 212, 191, 0.12); color: var(--accent-2); border-color: rgba(45, 212, 191, 0.35); }
+    .badge.amber { background: rgba(251, 191, 36, 0.12); color: var(--amber); border-color: rgba(251, 191, 36, 0.35); }
+    .hero { padding: 44px 0 32px; }
+    h1 { font-size: clamp(2rem, 4vw, 3.1rem); line-height: 1.15; margin: 16px 0; letter-spacing: -0.02em; }
+    .lead { font-size: 1.15rem; color: var(--text-1); max-width: 880px; margin: 0 0 28px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 11px 18px; border-radius: 10px; font-weight: 600; font-size: 0.95rem;
+      text-decoration: none; transition: all 0.15s ease; cursor: pointer;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--text-0);
+    }
+    .btn:hover { background: var(--bg-card-hover); border-color: var(--accent); transform: translateY(-1px); }
+    .btn.primary { background: linear-gradient(135deg, #0284c7, #0d9488); border-color: #38bdf8; color: #fff; }
+    .btn.primary:hover { filter: brightness(1.08); }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 16px; margin: 28px 0 40px;
+    }
+    .stat-card {
+      background: rgba(18, 28, 49, 0.85); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px 20px;
+    }
+    .stat-val { font-family: 'Space Mono', monospace; font-size: 1.65rem; font-weight: 700; color: var(--accent); }
+    .stat-lbl { font-size: 0.88rem; color: var(--text-2); margin-top: 4px; }
+    h2 { font-size: 1.55rem; margin: 44px 0 16px; letter-spacing: -0.01em; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 22px; transition: border-color 0.15s ease;
+    }
+    .card:hover { border-color: rgba(56, 189, 248, 0.55); }
+    .card h3 { margin: 10px 0 8px; font-size: 1.15rem; }
+    .card p { margin: 0 0 14px; color: var(--text-1); font-size: 0.94rem; }
+    .mono { font-family: 'Space Mono', monospace; font-size: 0.84rem; color: var(--accent-2); }
+    pre {
+      background: #060a12; border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; overflow-x: auto; font-family: 'Space Mono', monospace;
+      font-size: 0.83rem; color: #e2e8f0; margin: 10px 0;
+    }
+    .cmd-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .copy-btn {
+      font-family: 'Space Mono', monospace; font-size: 0.76rem; padding: 5px 10px;
+      border-radius: 6px; border: 1px solid var(--border); background: var(--bg-1);
+      color: var(--accent); cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    .boundary-box {
+      background: rgba(15, 23, 42, 0.9); border-left: 4px solid var(--amber);
+      border-top: 1px solid var(--border); border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border); border-radius: 10px; padding: 18px 22px;
+      margin-top: 24px; color: var(--text-1); font-size: 0.94rem;
+    }
+    footer {
+      margin-top: 56px; padding-top: 22px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+      color: var(--text-2); font-size: 0.88rem;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <span class="badge">GEOMETRIC DISCRETE PLANNING · SE(3) &amp; D3PM</span>
+      <span class="mono">github.com/jacobrsullivan/topographical-tensors · v5.4.1</span>
+    </div>
+
+    <section class="hero">
+      <span class="badge teal">DUAL-DOMAIN KERNEL · MIT CODE + CC-BY-4.0 CATALOG</span>
+      <h1>topographical-tensors</h1>
+      <p class="lead">
+        Uniting two discrete-planning domains under explicit local-frame invariants, sparse interaction graphs,
+        discrete diffusion, and exact algebraic/mechanical certification: <strong><code>topo_brick</code></strong>
+        (the 16,085-part certified 3D LDraw assembly engine powering <em>AI-LDRAW-MIXER</em>) and
+        <strong><code>topo_chess</code></strong> (&#8484;<sub>2</sub>-canonical Move-Potential Invariant Point Attention &amp; single-root D3PM for Searchless Chess).
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://ai-ldraw-mixer.vercel.app" data-track="cta_launch_vercel_mixer" data-domain-module="topo_brick" data-label="hero_launch_mixer">Launch Live 3D Brick Studio (Vercel) →</a>
+        <a class="btn" href="https://github.com/jacobrsullivan/topographical-tensors" data-track="github_repo_click" data-label="hero_repo">GitHub Repository</a>
+        <a class="btn" href="https://github.com/jacobrsullivan/topographical-tensors/releases/download/v5.4.1/topographical_tensors-5.4.1-py3-none-any.whl" data-track="release_asset_click" data-domain-module="topo_brick" data-label="hero_wheel_v541">Download v5.4.1 Wheel (.whl)</a>
+      </div>
+    </section>
+
+    <div class="stats">
+      <div class="stat-card">
+        <div class="stat-val">16,085 Parts</div>
+        <div class="stat-lbl">Calibrated LDraw SE(3) catalog, 322 LDConfig colors &amp; 6 connector families</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-val">80 / 80 (100%)</div>
+        <div class="stat-lbl">Blind unseen closed-manifold meshes certified (0.8807 Bands 2–4 IoU)</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-val">342 / 342</div>
+        <div class="stat-lbl">Gate 1–9D certificates replayed by planner-free Schema v1.1.1 verifier</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-val">0.905 ms</div>
+        <div class="stat-lbl">Single-root 6-ply D3PM chess horizon planning (17.4× faster than width-4 beam)</div>
+      </div>
+    </div>
+
+    <h2>Two Certified Geometric Domains</h2>
+    <div class="grid">
+      <div class="card" data-track="domain_tab_select" data-domain-module="topo_brick" data-gate-id="Gates_1_9D" data-label="card_topo_brick">
+        <span class="badge teal">Domain I · src/topo_brick/ (Gates 1–9D)</span>
+        <h3>Certified 3D Digital Brick Assembly</h3>
+        <p>
+          Torch-free <code>topo_brick.api</code> consumer kernel (<code>realize</code>, <code>repair</code>, <code>constrain</code>, <code>certify</code>):
+          29-D volumetric/normal mold retrieval across 1,499 pose signatures, ribbed hollow shells (<code>-50.8%</code> bricks, <code>-54.7%</code> plastic),
+          min-cost chromatic network flow for finite inventories (Set <code>10698-1</code>), continuous 6-axis half-ray insertion corridors,
+          and standalone 6-DoF HiGHS contact-wrench equilibrium certificates.
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" href="https://ai-ldraw-mixer.vercel.app" data-track="cta_launch_vercel_mixer" data-domain-module="topo_brick" data-label="card_try_mixer">Try Live in AI-LDRAW-MIXER</a>
+          <a class="btn" href="https://jacobrsullivan.github.io/AI-LDRAW-MIXER/" data-track="cta_launch_vercel_mixer" data-domain-module="topo_brick" data-label="card_mixer_showcase">Studio Showcase</a>
+        </div>
+      </div>
+
+      <div class="card" data-track="domain_tab_select" data-domain-module="topo_chess" data-gate-id="D3PM_v5" data-label="card_topo_chess">
+        <span class="badge">Domain II · src/topo_chess/ (v5.0.0)</span>
+        <h3>Move-Potential IPA &amp; D3PM Searchless Chess</h3>
+        <p>
+          Trained on a fixed single-workstation corpus (<code>1,269,820</code> Zobrist-deduplicated Lichess states &amp; <code>250,000</code> 6-ply Stockfish PVs):
+          44-channel rule-derived continuous ray-potential/pin-tension fields (<code>0.067 ms/state</code>), sparse legal-trajectory
+          &#8484;<sub>2</sub>-equivariant Invariant Point Attention (<code>-69.8%</code> pairwise FLOPs), and absorbing-state <code>D3PMHorizonPlanner</code>.
+        </p>
+        <div class="cta-row">
+          <a class="btn" href="https://github.com/jacobrsullivan/topographical-tensors/tree/main/paper" data-track="github_repo_click" data-domain-module="topo_chess" data-label="card_chess_paper">Searchless Chess Manuscript</a>
+          <a class="btn" href="https://github.com/jacobrsullivan/topographical-tensors/tree/main/src/topo_chess" data-track="github_repo_click" data-domain-module="topo_chess" data-label="card_chess_src">Explore topo_chess</a>
+        </div>
+      </div>
+    </div>
+
+    <h2>Install Release v5.4.1 &amp; Run Independent Verifier</h2>
+    <div class="card">
+      <div class="cmd-header">
+        <span class="badge teal">Python 3.11–3.13 · Wheel / Source Reproduction</span>
+        <button class="copy-btn" data-copy-cmd="pip install https://github.com/jacobrsullivan/topographical-tensors/releases/download/v5.4.1/topographical_tensors-5.4.1-py3-none-any.whl" data-label="copy_pip_wheel">Copy pip install</button>
+      </div>
+      <pre>pip install https://github.com/jacobrsullivan/topographical-tensors/releases/download/v5.4.1/topographical_tensors-5.4.1-py3-none-any.whl
+
+# Or clone &amp; run the planner-free independent certificate verifier and pytest gate suite
+git clone https://github.com/jacobrsullivan/topographical-tensors.git
+cd topographical-tensors
+pytest -q tests/test_topo_brick/</pre>
+    </div>
+
+    <div class="boundary-box">
+      <strong>Physical Validation Scope Boundary:</strong> Hardware benchmark validation (Gate 1, 8/8 CMU physical benchmarks + 93.3% zero-FP holdout accuracy across 120 unseen motif builds) applies strictly to <code>STUD_TUBE</code> interfaces; <code>PhysicalValidationCert</code> remains <code>UNKNOWN</code> unless an <code>ExternalPhysicalObservation</code> is attached.
+    </div>
+
+    <footer>
+      <span>Jacob Sullivan — Topographical Tensors &amp; Certified LDraw Brick Ecosystem</span>
+      <span>
+        <a href="https://github.com/jacobrsullivan/topographical-tensors" data-track="github_repo_click" data-label="footer_repo">GitHub</a> ·
+        <a href="https://github.com/jacobrsullivan/topographical-tensors/releases/tag/v5.4.1" data-track="release_asset_click" data-label="footer_v541">Release v5.4.1</a> ·
+        <a href="https://ldraw-core-viewer.vercel.app" data-track="cta_launch_vercel_mixer" data-label="footer_core_viewer">LDraw Core 3D Viewer</a>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>
