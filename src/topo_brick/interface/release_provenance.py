@@ -47,12 +47,17 @@ PINNED_RELEASE_CATALOG_SHA256_V110: str = (
 PINNED_RELEASE_CATALOG_SHA256_V111: str = (
     "e94bda3e7d96448ec319c571629d86a97d23d5c404f3780138327aff40d03e7d"
 )
+# Corrected window, door and panel records (`part_data_corrections`); same bundled archives as `1.1.1`
+PINNED_RELEASE_CATALOG_SHA256_V120: str = (
+    "58ffd00df089625ecc7a35392f077e18d1f682a1b39f72d31e19d65c1e52bfe4"
+)
 
 PINNED_RELEASE_CATALOG_SHA256_BY_SCHEMA: Mapping[str, str] = MappingProxyType(
     {
         "1.0.0": PINNED_RELEASE_CATALOG_SHA256_V100,
         "1.1.0": PINNED_RELEASE_CATALOG_SHA256_V110,
         "1.1.1": PINNED_RELEASE_CATALOG_SHA256_V111,
+        "1.2.0": PINNED_RELEASE_CATALOG_SHA256_V120,
     }
 )
 

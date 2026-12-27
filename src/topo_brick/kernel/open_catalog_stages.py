@@ -285,6 +285,7 @@ class ChromaticAllocationStage:
         view_priority: Optional[Any],
         perceptual_color_fn: Callable[..., float],
         open_color_palette_mode: str = "solid_54_default",
+        part_color_mode: str = "mean",
     ) -> Tuple[float, Optional[Any], float]:
         t0 = time.perf_counter()
         mean_de00 = 0.0
@@ -317,7 +318,18 @@ class ChromaticAllocationStage:
             )
             mean_de00 = float(chrom_res.skin_mean_delta_e00)
         elif vertex_colors_rgb is not None:
-            if open_color_palette_mode != "solid_54_default" or view_priority is not None:
+            if part_color_mode != "mean":
+                mean_de00 = float(
+                    perceptual_color_fn(
+                        state,
+                        v_pts_color,
+                        vertex_colors_rgb,
+                        open_color_palette_mode=open_color_palette_mode,
+                        view_priority=view_priority,
+                        part_color_mode=part_color_mode,
+                    )
+                )
+            elif open_color_palette_mode != "solid_54_default" or view_priority is not None:
                 mean_de00 = float(
                     perceptual_color_fn(
                         state,

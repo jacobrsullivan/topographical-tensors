@@ -896,6 +896,8 @@ def is_known_part_id(part_id: str) -> bool:
 
 def get_brick_primitive(part_id: str) -> BrickPrimitive:
     """Retrieve a brick primitive by LDraw part ID (`EXTENDED_BRICK_CATALOG` first, then `COMPILED_LDRAW_CATALOG`)."""
+    if LEGACY_PART_DATA_ACTIVE.get() and part_id.lower() in LEGACY_PART_PRIMITIVES:
+        return LEGACY_PART_PRIMITIVES[part_id.lower()]
     if part_id in EXTENDED_BRICK_CATALOG:
         return EXTENDED_BRICK_CATALOG[part_id]
     pid_l = part_id.lower()
@@ -925,6 +927,11 @@ from topo_brick.interface.tier_a_catalog import (  # noqa: E402
 from topo_brick.interface.ldraw_calibrated_frames import (  # noqa: E402
     LDRAW_CALIBRATED_TIER_A_FRAMES,
 )
+from topo_brick.interface.part_data_corrections import (  # noqa: E402
+    CORRECTED_PART_IDS,
+    LEGACY_PART_DATA_ACTIVE,
+    build_corrected_primitives,
+)
 
 for _pid_seed, _prim_seed in list(BRICK_CATALOG.items()):
     _cal = LDRAW_CALIBRATED_TIER_A_FRAMES.get(_pid_seed)
@@ -944,6 +951,9 @@ for _pid_ta, _prim_ta in list(TIER_A_CATALOG.items()):
             ldraw_export_rot_ld=_cal_ta[0],
             ldraw_export_pos_ld=_cal_ta[1],
         )
+# Corrected panes, glass and frame; the replaced records stay available for old certificates
+LEGACY_PART_PRIMITIVES: Dict[str, BrickPrimitive] = {_pid: TIER_A_CATALOG[_pid] for _pid in sorted(CORRECTED_PART_IDS)}
+TIER_A_CATALOG.update(build_corrected_primitives(LEGACY_PART_PRIMITIVES))
 EXTENDED_BRICK_CATALOG.update(TIER_A_CATALOG)
 TIER_A_CATALOG_IDS: Tuple[str, ...] = tuple(TIER_A_CATALOG.keys())
 SET_10698_KIT_IDS: Tuple[str, ...] = tuple(SET_10698_OFFICIAL_INVENTORY.keys())

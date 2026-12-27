@@ -478,6 +478,8 @@ def realize_compositional_mpd(
     ground_plane_z_ldu: float = 0.0,
     world_forbidden_support_boxes: Sequence[LDUBox] = (),
     open_color_palette_mode: str = "solid_54_default",
+    surface_part_variety: str = "reward_variety",
+    part_color_mode: str = "mean",
     verts_ldu: Optional[np.ndarray] = None,
     vertex_colors_rgb: Optional[np.ndarray] = None,
     vertex_region_labels: Optional[np.ndarray] = None,
@@ -608,6 +610,8 @@ def realize_compositional_mpd(
             deadline_monotonic_s=deadline_monotonic_s,
             ground_plane_z_ldu=0.0,
             open_color_palette_mode=open_color_palette_mode,
+            surface_part_variety=surface_part_variety,
+            part_color_mode=part_color_mode,
         )
         if _deadline_hit_comp() and sub_state.num_parts == 0:
             break
@@ -836,6 +840,7 @@ def realize_compositional_mpd(
             vertex_colors_rgb,
             open_color_palette_mode=open_color_palette_mode,
             view_priority=view_priority,
+            part_color_mode=part_color_mode,
         )
 
     from topo_brick.interface.catalog_retrieval_index import CatalogRetrievalResult

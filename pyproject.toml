@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "topographical-tensors"
-version = "5.4.1"
+version = "5.5.0"
 description = "Topographical Tensor Representations, Local-Frame Invariant Point Attention, Discrete Diffusion, and Certified 3D Digital Brick Assembly (topo_chess & topo_brick)"
 readme = "README.md"
 requires-python = ">=3.11"

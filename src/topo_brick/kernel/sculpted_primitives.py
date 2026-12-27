@@ -16,7 +16,9 @@ from topo_brick.interface.brick_catalog import (
     get_brick_primitive,
 )
 from topo_brick.interface.ldu_frames import C4_Z_ROT_IDS, LDUBox, LDUFrame, rot_id_to_matrix
+from topo_brick.interface.part_data_corrections import part_data_lru_cache
 from topo_brick.interface.port_manifold import AssemblyState, get_admissible_socket_pocket_ldu
+from topo_brick.kernel.part_variety import validate_part_color_mode
 from topo_brick.representation.interface_fields import SparseTiledTargetField
 
 
@@ -206,6 +208,30 @@ _PALETTE_SRGB: np.ndarray = np.array([c[2] for c in LDRAW_SOLID_PALETTE_SRGB], d
 LDRAW_SOLID_PALETTE_LAB: np.ndarray = srgb_to_cielab(_PALETTE_SRGB)
 
 
+def _majority_palette_index(
+    sample_labs: np.ndarray,
+    sample_weights: Optional[np.ndarray],
+    cand_labs: np.ndarray,
+    finish_penalties: np.ndarray,
+    mean_scores: np.ndarray,
+) -> Tuple[int, float]:
+    """
+    Palette index with the most sample votes, and the mean `ΔE_00` of all samples to that colour.
+    Ties go to the colour with the better mean-colour score, then to the lower palette index.
+    """
+    uniq, inverse = np.unique(sample_labs, axis=0, return_inverse=True)
+    inverse = np.asarray(inverse).reshape(-1)
+    n_u, n_c = uniq.shape[0], cand_labs.shape[0]
+    de = ciede2000_delta_e(np.repeat(uniq, n_c, axis=0), np.tile(cand_labs, (n_u, 1))).reshape(n_u, n_c)
+    nearest = np.argmin(de + finish_penalties[None, :], axis=1)
+    weights = np.ones(inverse.shape[0], dtype=np.float64) if sample_weights is None else sample_weights
+    votes = np.zeros(n_c, dtype=np.float64)
+    np.add.at(votes, nearest[inverse], weights)
+    top = np.flatnonzero(votes >= float(np.max(votes)) - 1e-9)
+    best = int(min(top, key=lambda i: (float(mean_scores[i]), int(i))))
+    return best, float(np.average(de[inverse, best], weights=weights))
+
+
 def assign_perceptual_ldraw_colors(
     state: AssemblyState,
     verts_ldu: np.ndarray,
@@ -214,13 +240,19 @@ def assign_perceptual_ldraw_colors(
     open_color_palette_mode: str = "solid_54_default",
     view_priority: Optional[Any] = None,
     preferred_finish: Optional[str] = None,
+    part_color_mode: str = "mean",
 ) -> float:
     """
     Assign official LDraw `color_id` to every placed part in `state` by sampling mesh vertices
     `(verts_ldu, vertex_colors_rgb)` and matching `LDRAW_SOLID_PALETTE_LAB` (or finish-penalized
     `LDConfig.ldr` in `ldconfig_finish_aware` mode) via `CIEDE2000` (`ΔE_00`). When `view_priority`
     is supplied, weights per-sample `ΔE_00` toward camera-facing samples along `-view_dir_ldu`.
+
+    `part_color_mode="mean"` (default) matches the mean sampled colour. `"majority"` lets each sample
+    vote for its own nearest palette colour (camera-weighted with `view_priority`), so a part that
+    straddles a colour edge takes one of the two real colours instead of a blend.
     """
+    majority = validate_part_color_mode(part_color_mode) == "majority"
     if state.num_parts == 0 or verts_ldu.shape[0] == 0 or vertex_colors_rgb.shape[0] == 0:
         return 0.0
     v_pts = np.asarray(verts_ldu, dtype=np.float64)
@@ -286,6 +318,7 @@ def assign_perceptual_ldraw_colors(
             sub_pts = v_pts[nn_idx]
             sub_labs = v_lab[nn_idx]
 
+        sample_w: Optional[np.ndarray] = None
         if cam_toward_vec is None:
             target_lab = np.mean(sub_labs, axis=0)
             raw_de = ciede2000_delta_e(target_lab[None, :], cand_labs)
@@ -313,6 +346,11 @@ def assign_perceptual_ldraw_colors(
             raw_de = sample_w @ de_mat
 
         scored_de = raw_de + finish_penalties
+        if majority:
+            best_idx, vote_de = _majority_palette_index(sub_labs, sample_w, cand_labs, finish_penalties, scored_de)
+            state.set_part_color(iid, int(cand_codes[best_idx]))
+            delta_es.append(vote_de)
+            continue
         best_idx = int(np.argmin(scored_de))
         state.set_part_color(iid, int(cand_codes[best_idx]))
         delta_es.append(float(raw_de[best_idx]))
@@ -346,7 +384,7 @@ def count_exposed_upward_studs(state: AssemblyState) -> int:
 _PACK_CSG_BIAS: int = 524288
 
 
-@lru_cache(maxsize=4096)
+@part_data_lru_cache(maxsize=4096)
 def _cached_local_csg_2ldu(part_id: str, rot_id: int) -> Tuple[np.ndarray, np.ndarray]:
     """Origin-centered `(coords_M3_int64, bounds_2x3_int64)` at `2 LDU` (`0.8 mm`) resolution."""
     prim = get_brick_primitive(part_id)
@@ -515,7 +553,7 @@ def _world_csg_keys_even(part_id: str, pose: LDUFrame) -> Tuple[np.ndarray, np.n
     return v_keys + delta_key, bounds + sh[None, :]
 
 
-@lru_cache(maxsize=8192)
+@part_data_lru_cache(maxsize=8192)
 def _fast_rel_mask6(
     part_id: str,
     rot_id: int,
@@ -560,7 +598,7 @@ def _fast_rel_mask6(
     return (rx0, rx1, ry0, ry1, rz0, rz1, min_z_loc, False, loc)
 
 
-@lru_cache(maxsize=2048)
+@part_data_lru_cache(maxsize=2048)
 def _fast_upward_stud_templates(
     part_id: str,
 ) -> Tuple[Tuple[int, int, int, int, Tuple[Tuple[int, int, int, int, int, int], ...]], ...]:
@@ -606,7 +644,7 @@ def _fast_upward_stud_templates(
     return tuple(out)
 
 
-@lru_cache(maxsize=1024)
+@part_data_lru_cache(maxsize=1024)
 def _fast_slope_grid_templates(
     part_id: str,
 ) -> Tuple[

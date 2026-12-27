@@ -84,6 +84,7 @@ class SculptedLiveSession:
     deadline_expired: Optional[Callable[[], bool]] = None
     try_commit_part: Optional[Callable[..., bool]] = None
     candidate_poses_scored: int = 0
+    surface_part_variety: str = "reward_variety"
 
     def capture_invariant_snapshot(self) -> SessionCommitSnapshot:
         """Capture exact volume, stock, trace, and scorer counters before a placement stage."""

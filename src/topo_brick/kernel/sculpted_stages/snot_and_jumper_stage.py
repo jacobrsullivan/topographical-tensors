@@ -15,6 +15,7 @@ from topo_brick.evaluation.static_equilibrium import FoundationPolicy
 from topo_brick.interface.brick_catalog import PortPolarity, get_brick_primitive
 from topo_brick.interface.catalog_retrieval_index import CATALOG_RETRIEVAL_INDEX
 from topo_brick.interface.ldu_frames import C4_Z_ROT_IDS, LDUBox, LDUFrame
+from topo_brick.kernel.part_variety import RepetitionPreference
 from topo_brick.kernel.sculpted_primitives import (
     _box_hits_forbidden,
     _fast_slope_grid_templates,
@@ -62,6 +63,7 @@ class SnotAndJumperPlacementStage:
         planned_by_z: Dict[int, List[Tuple[str, LDUFrame]]],
         _early_deadline_hit: Callable[[], bool],
         _support_mask_at_layer: Callable[[int], Optional[np.ndarray]],
+        repetition: Optional[RepetitionPreference] = None,
     ) -> int:
         all_sl_cands: List[Any] = []
         # Reserve multi-height Open-Catalog slopes, curved caps, wedges/rounds & thin structural panels
@@ -601,6 +603,9 @@ class SnotAndJumperPlacementStage:
                                     m_rot_tie = 0.014 * float(
                                         ((mesh_h_s ^ (mold_h_s * 19)) + mold_h_s * (1 + (mesh_h_s % 7))) % 11
                                     )
+                                    if repetition is not None:
+                                        # The per-mold tie-break spread is larger than the repeat term
+                                        m_rot_tie = 0.0
                                     wide_scale_s = (4.0 / float(area_xy_s)) if area_xy_s > 4 else 1.0
                                     vd_norm_s = val_diff * wide_scale_s
                                     ev_norm_s = max(0.5, eff_vol_s * wide_scale_s)
@@ -650,9 +655,26 @@ class SnotAndJumperPlacementStage:
                     return 0.12 if vd_b <= 1e-6 else 0.10
                 return 0.05
 
+            visible_sl: Dict[Tuple[str, int, Tuple[int, int, int]], bool] = {}
+            if repetition is not None:
+                for c in all_sl_cands:
+                    visible_sl[(c[2], c[3].rot_id, c[3].pos)] = repetition.is_visible(
+                        b.transform(c[3]) for b in get_brick_primitive(c[2]).hull_boxes
+                    )
+
+            def _repeat_term(entry: Tuple[Any, ...], used_n: int) -> float:
+                assert repetition is not None
+                return repetition.score(
+                    used_n,
+                    _mold_s3_first_bonus(entry[3], -entry[1]),
+                    rep_pen_sl,
+                    12,
+                    visible_sl[(entry[3], entry[4], entry[5])],
+                )
+
             sl_heap = [
                 (
-                    -(c[0] + _mold_s3_first_bonus(c[2], c[1])),
+                    -(c[0] + (_mold_s3_first_bonus(c[2], c[1]) if repetition is None else 0.0)),
                     -c[1],
                     0,
                     c[2],
@@ -698,9 +720,11 @@ class SnotAndJumperPlacementStage:
                     occ_cells_c,
                 ) = heapq.heappop(sl_heap)
                 cur_used = reserved_mold_counts.get(pid_cs, 0)
-                if -neg_vd <= 1e-6 and cur_used >= 1:
+                # A slope with no volume gain is only there for its look: by default it adds a mold that is
+                # not used yet, with `prefer_repetition` one that already is
+                if -neg_vd <= 1e-6 and (cur_used >= 1) == (repetition is None):
                     continue
-                if cur_used != used_seen:
+                if repetition is None and cur_used != used_seen:
                     fb_s = _mold_s3_first_bonus(pid_cs, -neg_vd)
                     base_sc = -neg_sc - (fb_s if used_seen == 0 else 0.0) + rep_pen_sl * float(min(12, used_seen))
                     heapq.heappush(
@@ -822,6 +846,18 @@ class SnotAndJumperPlacementStage:
                         has_top_stud_at_p[sx_t, sy_t, p_cs + h_cs - 1] = True
                 planned_by_z.setdefault(p_cs * 8, []).append((pid_cs, pose_cs))
                 reserved_mold_counts[pid_cs] = cur_used + 1
+                if repetition is not None and cur_used < 12:
+                    # Scores of this mold rise with use, so the lazy re-push above would find them too late
+                    sl_heap = [
+                        (
+                            (e[0] + _repeat_term(e, cur_used) - _repeat_term(e, cur_used + 1), e[1], cur_used + 1)
+                            + e[3:]
+                            if e[3] == pid_cs
+                            else e
+                        )
+                        for e in sl_heap
+                    ]
+                    heapq.heapify(sl_heap)
                 if rem_inv is not None:
                     rem_inv[pid_cs] = rem_inv.get(pid_cs, 0) - 1
 

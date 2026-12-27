@@ -57,6 +57,7 @@ class PortalFrustumFastPathStage:
         t_sculpt0: float,
         deadline_monotonic_s: Optional[float] = None,
         ground_plane_z_ldu: float = 0.0,
+        part_color_mode: str = "mean",
     ) -> Optional[Tuple[AssemblyState, SparseTiledTargetField, Any]]:
         if deadline_monotonic_s is not None and time.monotonic() >= deadline_monotonic_s:
             return None
@@ -113,6 +114,7 @@ class PortalFrustumFastPathStage:
             view_priority=view_priority,
             perceptual_color_fn=assign_perceptual_ldraw_colors,
             open_color_palette_mode=open_color_palette_mode,
+            part_color_mode=part_color_mode,
         )
         verify_standalone_sculpted_state_invariants(
             st_fast,

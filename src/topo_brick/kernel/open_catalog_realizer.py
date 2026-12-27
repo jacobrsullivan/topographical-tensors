@@ -29,6 +29,7 @@ from topo_brick.kernel.open_catalog_stages import (
     TargetPrepStage,
     TraceCertifyStage,
 )
+from topo_brick.kernel.part_variety import make_repetition_preference
 from topo_brick.kernel.sculpted_primitives import (
     BRICK_TO_PLATE_AND_TILE_MAP,
     LDRAW_SOLID_PALETTE_LAB,
@@ -132,6 +133,8 @@ def realize_open_catalog_sculpted(
     ground_plane_z_ldu: float = 0.0,
     vertex_region_labels: Optional[np.ndarray] = None,
     open_color_palette_mode: str = "solid_54_default",
+    surface_part_variety: str = "reward_variety",
+    part_color_mode: str = "mean",
     symmetry_plane_axis: Optional[str] = None,
     symmetry_plane_coord_ldu: Optional[float] = None,
     _forced_plan: Optional[Tuple[List[Tuple[int, int]], Dict[int, Tuple[Tuple[int, int], Tuple[int, int]]], int]] = None,
@@ -192,6 +195,8 @@ def realize_open_catalog_sculpted(
                 ground_plane_z_ldu=wb_in.local_ground_plane_z_ldu,
                 vertex_region_labels=vertex_region_labels,
                 open_color_palette_mode=open_color_palette_mode,
+                surface_part_variety=surface_part_variety,
+                part_color_mode=part_color_mode,
                 symmetry_plane_axis=symmetry_plane_axis,
                 symmetry_plane_coord_ldu=wb_in.local_symmetry_plane_coord_ldu,
                 _forced_plan=_forced_plan,
@@ -274,6 +279,7 @@ def realize_open_catalog_sculpted(
         allowed_part_ids=prep.inv_allowed_for_ret,
         vertex_region_labels=vertex_region_labels,
         open_color_palette_mode=open_color_palette_mode,
+        part_color_mode=part_color_mode,
         symmetry_plane_axis=symmetry_plane_axis,
         symmetry_plane_coord_ldu=symmetry_plane_coord_ldu,
         forced_plan=_forced_plan,
@@ -298,6 +304,7 @@ def realize_open_catalog_sculpted(
         view_priority=view_priority,
         deadline_monotonic_s=deadline_monotonic_s,
         _forced_plan=_forced_plan,
+        repetition=make_repetition_preference(surface_part_variety, prep),
     )
     if core_plan is None:
         return _early_expired()
@@ -327,6 +334,7 @@ def realize_open_catalog_sculpted(
         eval_only=_eval_only,
         max_waves=_max_waves,
         verts_ldu=verts_ldu,
+        surface_part_variety=surface_part_variety,
     )
     snap_core = sess.capture_invariant_snapshot()
     build_and_commit_core_session(sess)
@@ -413,6 +421,7 @@ def realize_open_catalog_sculpted(
             view_priority=view_priority,
             perceptual_color_fn=assign_perceptual_ldraw_colors,
             open_color_palette_mode=open_color_palette_mode,
+            part_color_mode=part_color_mode,
         )
         eff_fine_tf_fn = _build_fine_target_field_from_occ6
 

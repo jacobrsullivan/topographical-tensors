@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import IntEnum
-from functools import lru_cache
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
@@ -37,8 +36,10 @@ from topo_brick.interface.ldu_frames import (
     relative_transform,
     rot_id_to_matrix,
 )
+from topo_brick.interface.part_data_corrections import part_data_lru_cache
 
-@lru_cache(maxsize=65536)
+
+@part_data_lru_cache(maxsize=65536)
 def _get_placed_world_ports(
     part_id: str, pose: LDUFrame
 ) -> Tuple[Tuple[int, LDUFrame, PortPolarity, ConnectorType], ...]:
@@ -49,7 +50,7 @@ def _get_placed_world_ports(
     )
 
 
-@lru_cache(maxsize=65536)
+@part_data_lru_cache(maxsize=65536)
 def _get_anchor_templates(
     u_rot_id: int,
     u_polarity: PortPolarity,
@@ -135,7 +136,7 @@ _C4_COMPAT_ROT_PAIRS: FrozenSet[Tuple[int, int]] = frozenset(
 )
 
 
-@lru_cache(maxsize=512)
+@part_data_lru_cache(maxsize=512)
 def _boxes_uniquely_identify_ports(part_id: str) -> bool:
     """
     Return True iff `(min-corner-canonicalized world_boxes, gravity_local)` uniquely determines
@@ -380,7 +381,7 @@ class IncrementalCandidateCache:
     state_version: int = 0
 
 
-@lru_cache(maxsize=16384)
+@part_data_lru_cache(maxsize=16384)
 def _get_rel_protrusion_offsets(
     part_id: str, rot_id: int
 ) -> Tuple[Tuple[int, int, int, int, int, int, int], ...]:
@@ -394,7 +395,7 @@ def _get_rel_protrusion_offsets(
     return tuple(out)
 
 
-@lru_cache(maxsize=16384)
+@part_data_lru_cache(maxsize=16384)
 def _get_rel_outer_bounds(
     part_id: str, rot_id: int
 ) -> Tuple[int, int, int, int, int, int]:
@@ -450,7 +451,7 @@ def get_admissible_socket_pocket_ldu(connector_type: ConnectorType) -> LDUBox:
     return LDUBox(-8, -8, -8, 8, 8, 8)
 
 
-@lru_cache(maxsize=16384)
+@part_data_lru_cache(maxsize=16384)
 def _get_rel_hull_box_offsets(part_id: str, rot_id: int) -> Tuple[Tuple[int, int, int, int, int, int], ...]:
     """Return origin-centered rotated hull box bounds `(xmin, ymin, zmin, xmax, ymax, zmax)` for `(part_id, rot_id)`."""
     prim = get_brick_primitive(part_id)
@@ -462,7 +463,7 @@ def _get_rel_hull_box_offsets(part_id: str, rot_id: int) -> Tuple[Tuple[int, int
     return tuple(res)
 
 
-@lru_cache(maxsize=16384)
+@part_data_lru_cache(maxsize=16384)
 def _get_rel_socket_pocket_bounds(part_id: str, rot_id: int, local_pid: int) -> Tuple[int, int, int, int, int, int]:
     """Return origin-centered rotated female socket pocket bounds `(xmin, ymin, zmin, xmax, ymax, zmax)`."""
     pspec = get_brick_primitive(part_id).ports[local_pid]

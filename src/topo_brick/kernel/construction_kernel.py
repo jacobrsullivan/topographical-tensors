@@ -14,6 +14,7 @@ Topo-Brick Universal Construction Kernel (`realize`, `certify`, `constrain`, `re
 from __future__ import annotations
 
 import importlib
+import math
 import time
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
@@ -43,10 +44,14 @@ if TYPE_CHECKING:
 import numpy as np
 
 from topo_brick.evaluation.static_equilibrium import (
+    PatchWrenches,
     EquilibriumResult,
     FoundationPolicy,
+    PrimalEquilibriumWitness,
+    STANDARD_GRAVITY,
     SparseStaticEquilibriumValidator,
 )
+from topo_brick.evaluation.incremental_equilibrium import make_prefix_witness
 from topo_brick.interface.brick_catalog import (
     STABLETEXT2BRICK_8PART_KIT,
     are_connectors_compatible,
@@ -401,7 +406,8 @@ class TopoBrickKernel:
                 blocked_i.append(-1)
             for s_idx, step in enumerate(steps_c):
                 if step.op_type == AtomicOpType.REORIENT_ASSEMBLY:
-                    if not (eff_c_trace is not None and eff_c_trace.allow_reorientation):
+                    has_direction = 1e-6 <= math.sqrt(sum(float(g) * float(g) for g in step.gravity_unit)) < math.inf
+                    if not (eff_c_trace is not None and eff_c_trace.allow_reorientation and has_direction):
                         if first_u is None:
                             first_u = s_idx
                             max_u = float("inf")
@@ -756,12 +762,13 @@ class TopoBrickKernel:
             base_witness: Any = None
             plumb_deltas: Dict[Tuple[int, int], Tuple[float, float, float]] = {}
             plumb_hop_cache: Dict[int, Any] = {}
-            full_hops_ref: Optional[Dict[int, Any]] = (
-                getattr(self.validator, "_last_plumb_hop_cache", None)
-                if getattr(self.validator, "_last_plumb_state_version", -1) == assembly.state_version
+            cur_grav = STANDARD_GRAVITY
+            n_trace_steps = len(eff_trace.steps)
+            inc_wit = (
+                make_prefix_witness(self.validator, fp_enum, n_trace_steps, ground_plane_z_ldu)
+                if verify_prefix
                 else None
             )
-            cur_lat_xy = (0.0, 0.0)
             grounded_reachable: Set[int] = set()
             ins_xy_boxes: Dict[Tuple[int, int], List[LDUBox]] = {}
             ins_max_z = -10**9
@@ -814,7 +821,6 @@ class TopoBrickKernel:
                                     grounded_reachable.add(nb_g)
                                     q_gr.append(nb_g)
 
-            n_trace_steps = len(eff_trace.steps)
             for s_idx, step in enumerate(eff_trace.steps):
                 if eff_cert_deadline is not None and time.monotonic() >= eff_cert_deadline:
                     if verify_prefix and first_unstable is None:
@@ -863,6 +869,8 @@ class TopoBrickKernel:
                             pid_p, pose_p, is_grounded=gr_p, color_id=col_p
                         )
                         _sync_grounded_add(actual_iid, gr_p)
+                        if inc_wit is not None:
+                            inc_wit.observe(prefix_state, actual_iid)
                         if verify_insertion and not used_temp_supports:
                             _record_ins_boxes(prefix_state.placed_parts[actual_iid].world_boxes)
                     except ValueError:
@@ -879,28 +887,14 @@ class TopoBrickKernel:
                                 max_u = float("inf")
                         elif (
                             gr_p
-                            and cur_lat_xy == (0.0, 0.0)
+                            and cur_grav == STANDARD_GRAVITY
                             and base_lp_eta <= 1.0 - 1e-6
                             and (
                                 fp_enum == FoundationPolicy.CLUTCHED_BASEPLATE
                                 or (
                                     fp_enum == FoundationPolicy.TABLE_FRICTION_ONLY
-                                    and p.world_boxes
-                                    and any(
-                                        abs(float(b.zmin) - ground_plane_z_ldu) <= 0.25
-                                        and (b.xmin + 0.5)
-                                        <= (
-                                            sum(float(bx.volume_ldu3) * 0.5 * (bx.xmin + bx.xmax) for bx in p.world_boxes)
-                                            / max(1.0, sum(float(bx.volume_ldu3) for bx in p.world_boxes))
-                                        )
-                                        <= (b.xmax - 0.5)
-                                        and (b.ymin + 0.5)
-                                        <= (
-                                            sum(float(bx.volume_ldu3) * 0.5 * (bx.ymin + bx.ymax) for bx in p.world_boxes)
-                                            / max(1.0, sum(float(bx.volume_ldu3) for bx in p.world_boxes))
-                                        )
-                                        <= (b.ymax - 0.5)
-                                        for b in p.world_boxes
+                                    and self.validator.table_rest_ok(
+                                        prefix_state._parts[actual_iid], ground_plane_z_ldu
                                     )
                                 )
                             )
@@ -911,7 +905,7 @@ class TopoBrickKernel:
                             s_idx == n_trace_steps - 1
                             and not temp_tag_to_iid
                             and prefix_place_ok
-                            and cur_lat_xy == (0.0, 0.0)
+                            and cur_grav == STANDARD_GRAVITY
                             and prefix_state.num_parts == len(parts)
                         ):
                             if not np.isinf(eq.peak_utilization):
@@ -924,21 +918,12 @@ class TopoBrickKernel:
                         else:
                             can_ext = False
                             peak_d = float("inf")
+                            seed_lp = False
                             if (
                                 fp_enum in (FoundationPolicy.CLUTCHED_BASEPLATE, FoundationPolicy.TABLE_FRICTION_ONLY)
-                                and cur_lat_xy == (0.0, 0.0)
+                                and cur_grav == STANDARD_GRAVITY
                                 and not np.isinf(base_lp_eta)
                             ):
-                                if (
-                                    full_hops_ref is not None
-                                    and fp_enum == FoundationPolicy.CLUTCHED_BASEPLATE
-                                    and not used_temp_supports
-                                    and iid_p in full_hops_ref
-                                    and iid_p not in plumb_hop_cache
-                                ):
-                                    fh_i = full_hops_ref[iid_p]
-                                    if all((h_it[0] in prefix_state._parts) for h_it in fh_i if not h_it[-1]):
-                                        plumb_hop_cache[iid_p] = tuple(h_it for h_it in fh_i if not h_it[-1])
                                 can_ext, peak_d = self.validator.can_extend_plumb_primal_witness(
                                     prefix_state,
                                     iid_p,
@@ -948,25 +933,50 @@ class TopoBrickKernel:
                                     foundation_policy=fp_enum,
                                     ground_plane_z_ldu=ground_plane_z_ldu,
                                 )
-                                if not can_ext and prefix_state.num_parts >= 40:
+                                if not can_ext and inc_wit is not None and prefix_state.num_parts >= 48:
+                                    wit_ext = inc_wit.try_extend(prefix_state, eff_cert_deadline)
+                                    if wit_ext is not None:
+                                        can_ext = True
+                                        base_witness = wit_ext
+                                        base_lp_eta = peak_d = float(wit_ext.eta_value)
+                                        plumb_deltas.clear()
+                                    else:
+                                        # The incremental witness starts from one full LP solution
+                                        seed_lp = inc_wit.needs_base
+                                if not can_ext and not seed_lp and prefix_state.num_parts >= 40:
+                                    pier_wit: List[PrimalEquilibriumWitness] = []
                                     can_ext, peak_d = self.validator.verify_two_pier_bearing_compression(
                                         prefix_state,
                                         foundation_policy=fp_enum,
                                         ground_plane_z_ldu=ground_plane_z_ldu,
+                                        out_witness=pier_wit,
                                     )
                                     if can_ext:
-                                        base_lp_eta = min(base_lp_eta, peak_d)
+                                        # Its loads replace the old witness, which has no load for this part
+                                        base_witness = pier_wit[0]
+                                        base_lp_eta = peak_d
+                                        plumb_deltas.clear()
                             if can_ext and max(base_lp_eta, peak_d) <= 1.0 - 1e-5:
                                 max_u = max(max_u, base_lp_eta, peak_d)
                                 stable_steps += 1
                             else:
+                                wr_sink: Optional[PatchWrenches] = (
+                                    {}
+                                    if inc_wit is not None
+                                    and cur_grav == STANDARD_GRAVITY
+                                    and prefix_state.num_parts >= 48
+                                    else None
+                                )
                                 eq_c = self.validator.evaluate(
                                     prefix_state,
                                     foundation_policy=fp_enum,
-                                    lateral_accel_xy=cur_lat_xy,
+                                    gravity_unit=cur_grav,
                                     ground_plane_z_ldu=ground_plane_z_ldu,
                                     deadline_monotonic_s=eff_cert_deadline,
+                                    _wrench_sink=wr_sink,
                                 )
+                                if wr_sink is not None and eq_c.is_stable:
+                                    inc_wit.adopt(wr_sink, eq_c)
                                 if not np.isinf(eq_c.peak_utilization):
                                     max_u = max(max_u, float(eq_c.peak_utilization))
                                 if eq_c.is_stable:
@@ -1136,6 +1146,8 @@ class TopoBrickKernel:
                                 color_id=sp_sub.color_id,
                             )
                             _sync_grounded_add(act_s, sp_sub.is_grounded)
+                            if inc_wit is not None:
+                                inc_wit.observe(prefix_state, act_s)
                             if verify_insertion and not used_temp_supports:
                                 _record_ins_boxes(prefix_state.placed_parts[act_s].world_boxes)
                         except ValueError:
@@ -1152,7 +1164,7 @@ class TopoBrickKernel:
                             eq_sub = self.validator.evaluate(
                                 prefix_state,
                                 foundation_policy=fp_enum,
-                                lateral_accel_xy=cur_lat_xy,
+                                gravity_unit=cur_grav,
                                 ground_plane_z_ldu=ground_plane_z_ldu,
                                 deadline_monotonic_s=eff_cert_deadline,
                             )
@@ -1195,6 +1207,8 @@ class TopoBrickKernel:
                             step.part_id, step.pose, is_grounded=step.is_grounded
                         )
                         _sync_grounded_add(act_t, step.is_grounded)
+                        if inc_wit is not None:
+                            inc_wit.observe(prefix_state, act_t)
                         temp_tag_to_iid[step.temp_support_tag] = temp_iid
                         ts_ok = True
                     except ValueError:
@@ -1206,7 +1220,7 @@ class TopoBrickKernel:
                             self.validator.evaluate(
                                 prefix_state,
                                 foundation_policy=fp_enum,
-                                lateral_accel_xy=cur_lat_xy,
+                                gravity_unit=cur_grav,
                                 ground_plane_z_ldu=ground_plane_z_ldu,
                                 deadline_monotonic_s=eff_cert_deadline,
                             )
@@ -1239,6 +1253,8 @@ class TopoBrickKernel:
                     rem_iid = temp_tag_to_iid.pop(step.temp_support_tag)
                     rem_part = prefix_state._parts[rem_iid]
                     prefix_state.remove_part(rem_iid)
+                    if inc_wit is not None:
+                        inc_wit.reset(prefix_state)
                     if verify_insertion:
                         eval_ins += 1
                         if check_monotone_insertion_corridor(
@@ -1259,7 +1275,7 @@ class TopoBrickKernel:
                             eq_rem = self.validator.evaluate(
                                 prefix_state,
                                 foundation_policy=fp_enum,
-                                lateral_accel_xy=cur_lat_xy,
+                                gravity_unit=cur_grav,
                                 ground_plane_z_ldu=ground_plane_z_ldu,
                                 deadline_monotonic_s=eff_cert_deadline,
                             )
@@ -1275,25 +1291,27 @@ class TopoBrickKernel:
                                 max_u = float("inf")
 
                 elif op == AtomicOpType.REORIENT_ASSEMBLY:
-                    if not eff_trace.allow_reorientation:
+                    g_norm = math.sqrt(sum(float(g) * float(g) for g in step.gravity_unit))
+                    if not (eff_trace.allow_reorientation and 1e-6 <= g_norm < math.inf):
                         if verify_prefix:
                             eval_steps += 1
                             if first_unstable is None:
                                 first_unstable = s_idx
                                 max_u = float("inf")
                         continue
-                    cur_lat_xy = (float(step.gravity_unit[0]), float(step.gravity_unit[1]))
+                    cur_grav = tuple(float(g) / g_norm for g in step.gravity_unit)
                     if verify_prefix:
                         eval_steps += 1
                         eq_ro = self.validator.evaluate(
                             prefix_state,
                             foundation_policy=fp_enum,
-                            lateral_accel_xy=cur_lat_xy,
+                            gravity_unit=cur_grav,
                             ground_plane_z_ldu=ground_plane_z_ldu,
                             deadline_monotonic_s=eff_cert_deadline,
                         )
                         if eq_ro.is_stable:
                             base_lp_eta = float(eq_ro.peak_utilization)
+                            base_witness = eq_ro.primal_witness
                             plumb_deltas.clear()
                             max_u = max(max_u, base_lp_eta)
                             stable_steps += 1
@@ -1461,10 +1479,14 @@ class TopoBrickKernel:
         if verify_calibrated_substud_physics or verify_model_agreement:
             from topo_brick.evaluation.physical_validation import CalibratedSubStudPolygonValidator
 
-            sub_res_cached = CalibratedSubStudPolygonValidator().evaluate_assembly_state(assembly)
+            sub_res_cached = CalibratedSubStudPolygonValidator().evaluate_assembly_state(
+                assembly, deadline_monotonic_s=eff_cert_deadline
+            )
 
         if (verify_calibrated_substud_physics or verify_model_agreement) and sub_res_cached is not None:
-            agreed = bool(sub_res_cached.is_stable == eq.is_stable)
+            # A solve that ran out of time reports "not stable" but has no verdict to agree with
+            timed_out = eq.budget_exceeded or sub_res_cached.budget_exceeded
+            agreed = bool(sub_res_cached.is_stable == eq.is_stable) and not timed_out
             cal_pass = bool(agreed and sub_res_cached.is_stable) if verify_calibrated_substud_physics else agreed
             agree_cert = ModelAgreementCert(
                 status=CertStatus.PASS if cal_pass else CertStatus.FAIL,
@@ -1858,6 +1880,8 @@ class TopoBrickKernel:
         request_spec: Optional[RealizeRequestSpec] = None,
         vertex_region_labels: Optional[np.ndarray] = None,
         open_color_palette_mode: str = "solid_54_default",
+        surface_part_variety: str = "reward_variety",
+        part_color_mode: str = "mean",
         symmetry_plane_axis: Optional[str] = None,
         symmetry_plane_coord_ldu: Optional[float] = None,
     ) -> KernelRealizeResult:
@@ -1910,6 +1934,8 @@ class TopoBrickKernel:
                 ground_plane_z_ldu=ground_plane_z_ldu,
                 vertex_region_labels=vertex_region_labels,
                 open_color_palette_mode=open_color_palette_mode,
+                surface_part_variety=surface_part_variety,
+                part_color_mode=part_color_mode,
                 symmetry_plane_axis=symmetry_plane_axis,
                 symmetry_plane_coord_ldu=symmetry_plane_coord_ldu,
             )

@@ -12,7 +12,7 @@ Measures in fresh isolated Python subprocesses (pinned to single-core execution)
      independent replay (`"torch" not in sys.modules`),
   5. Isolated `python -m topo_brick.evaluation.independent_verifier --self-test` (`0` kernel
      imports and `"torch" not in sys.modules`),
-  6. Pinned asset provenance & Schema `1.1.1` / `1.1.0` / `1.0.0` verification check.
+  6. Pinned asset provenance & Schema `1.2.0` / `1.1.1` / `1.1.0` / `1.0.0` verification check.
 """
 
 from __future__ import annotations
@@ -191,7 +191,7 @@ print(json.dumps({
 """
     )
 
-    # 6. Pinned release catalog provenance & schema compatibility (`1.0.0`, `1.1.0`, `1.1.1`)
+    # 6. Pinned release catalog provenance & schema compatibility (`1.0.0`, `1.1.0`, `1.1.1`, `1.2.0`)
     p6 = _run_probe(
         """
 import json, time
@@ -202,11 +202,15 @@ from topo_brick.evaluation.independent_verifier import (
     compute_catalog_sha256,
 )
 from topo_brick.interface.release_provenance import (
+    PINNED_RELEASE_CATALOG_SHA256_BY_SCHEMA,
     PINNED_RELEASE_CATALOG_SHA256_V111,
     verify_bundled_asset_digests,
 )
 prov = verify_bundled_asset_digests()
 cat_sha = compute_catalog_sha256()
+all_pinned = all(
+    compute_catalog_sha256(s) == PINNED_RELEASE_CATALOG_SHA256_BY_SCHEMA.get(s) for s in SUPPORTED_CERTIFICATE_SCHEMAS
+)
 ms = (time.perf_counter() - t0) * 1000.0
 print(json.dumps({
     "in_process_ms": round(ms, 3),
@@ -214,6 +218,7 @@ print(json.dumps({
     "supported_schemas": list(SUPPORTED_CERTIFICATE_SCHEMAS),
     "assets_verified_count": len(prov),
     "catalog_sha256_matches_v111": cat_sha == PINNED_RELEASE_CATALOG_SHA256_V111,
+    "all_schemas_match_pins": all_pinned,
 }))
 """
     )
@@ -275,6 +280,7 @@ print(json.dumps({
         and len(p5["kernel_modules_loaded"]) == 0
         and not p5["torch_loaded"]
         and p6["catalog_sha256_matches_v111"]
+        and p6["all_schemas_match_pins"]
         and p7["certified"]
         and p7["mpd_roundtrip_verified"]
         and p7["independent_verified"]

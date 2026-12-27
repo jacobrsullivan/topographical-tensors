@@ -605,6 +605,7 @@ class SmoothTileAndSlabPortfolioStage:
                     _pre_ret=ret_res,
                     _eval_only=True,
                     _max_waves=(2 if mesh_sub_total < 2200 else 1),
+                    surface_part_variety=sess.surface_part_variety,
                 )
                 iou_try, in_try, ov_try, mask_try = _exact_certified_occ6_iou(st_try)
                 if view_priority is not None:
@@ -668,7 +669,7 @@ class SmoothTileAndSlabPortfolioStage:
                     sess.state, kit_set, suppress_boxes=suppress_studless_capping_boxes, rem_inv=sess.rem_inv
                 )
                 sess.plumb_hop_cache.clear()
-            elif sess.rem_inv is None:
+            elif sess.rem_inv is None and sess.surface_part_variety == "reward_variety":
                 present_molds = {p.part_id for p in sess.state.placed_parts.values()}
                 matched_now_t = sess.state.matched_port_pairs
                 for iid_t in sorted(sess.state.placed_parts.keys()):
@@ -687,8 +688,11 @@ class SmoothTileAndSlabPortfolioStage:
 
         # (Step 5b) Zero-IoU-delta inline decomposition of completely top-exposed, 100%-supported `24 LDU`
         #           rectangular bricks into `(8 LDU plate + 8 LDU plate + 8 LDU smooth tile)` of identical footprint
-        #           (all eligible roof bricks in `smooth_studless`; at most 1 brick per unused tile mold in default mode).
-        if not _eval_only and sess.rem_inv is None and (smooth_mode or len(sess.state.placed_parts) <= 90):
+        #           (all eligible roof bricks in `smooth_studless`; at most 1 brick per unused tile mold in default mode,
+        #           which is a pure first-use pass and therefore off with `prefer_repetition`).
+        if not _eval_only and sess.rem_inv is None and (
+            smooth_mode or (len(sess.state.placed_parts) <= 90 and sess.surface_part_variety == "reward_variety")
+        ):
             matched_cur = sess.state.matched_port_pairs
             present_molds_b = {p.part_id for p in sess.state.placed_parts.values()}
             decomp_targets: Dict[int, Tuple[List[Tuple[str, LDUFrame]], bool]] = {}

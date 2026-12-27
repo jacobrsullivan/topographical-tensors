@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from collections import deque
 import copy
-from functools import lru_cache
 import math
 import time
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
@@ -25,6 +24,7 @@ from topo_brick.evaluation.static_equilibrium import FoundationPolicy
 from topo_brick.interface.brick_catalog import PortPolarity, get_brick_primitive
 from topo_brick.interface.catalog_retrieval_index import CATALOG_RETRIEVAL_INDEX
 from topo_brick.interface.ldu_frames import C4_Z_ROT_IDS, LDUBox, LDUFrame
+from topo_brick.interface.part_data_corrections import part_data_lru_cache
 from topo_brick.interface.port_manifold import AssemblyState
 
 PLATE_TO_TILE: Dict[str, str] = {
@@ -53,7 +53,7 @@ def _box_hits_forbidden(box: LDUBox, forbidden_boxes: Sequence[LDUBox]) -> bool:
     return any(box.intersects(fb) for fb in forbidden_boxes)
 
 
-@lru_cache(maxsize=512)
+@part_data_lru_cache(maxsize=512)
 def _span_rid(pid: str, sx: int, sy: int) -> int:
     pr = get_brick_primitive(pid)
     for r in C4_Z_ROT_IDS:
@@ -65,7 +65,7 @@ def _span_rid(pid: str, sx: int, sy: int) -> int:
     raise ValueError(f"No span ({sx}, {sy}) for {pid}")
 
 
-@lru_cache(maxsize=512)
+@part_data_lru_cache(maxsize=512)
 def _cached_plate_pose(
     plate_pid: str, xmin: int, ymin: int, zmin: int, xmax: int, ymax: int, zmax: int
 ) -> Optional[LDUFrame]:
@@ -667,7 +667,7 @@ def _try_blind_stepped_frustum_candidates(
     return out
 
 
-@lru_cache(maxsize=512)
+@part_data_lru_cache(maxsize=512)
 def _get_anti_port_templates(
     pid: str,
 ) -> Tuple[Tuple[Tuple[int, int, int], int, Tuple[int, int, int], Tuple[LDUBox, ...]], ...]:
@@ -691,7 +691,7 @@ def _get_anti_port_templates(
     return tuple(out)
 
 
-@lru_cache(maxsize=64)
+@part_data_lru_cache(maxsize=64)
 def _get_cap_templates(kit_frozen: FrozenSet[str]) -> Tuple[Tuple[Any, ...], ...]:
     allowed_cls = {"CURVED_SLOPE", "PLANAR_SLOPE", "STEEP_SLOPE", "XY_WEDGE_ROUND", "THIN_PANEL", "SMOOTH_TILE", "CORE_PLATE"}
     cands: List[Tuple[str, float]] = []

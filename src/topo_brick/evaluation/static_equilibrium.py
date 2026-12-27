@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import hashlib
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -45,9 +46,34 @@ except ImportError:  # pragma: no cover
     _HAS_HIGHSPY = False
 
 from topo_brick.interface.brick_catalog import ConnectorType, get_brick_primitive
+from topo_brick.interface.part_data_corrections import LEGACY_PART_DATA_ACTIVE
 from topo_brick.interface.port_manifold import AssemblyState, GlobalPortId
 
 ContactEdgeKey = Tuple[GlobalPortId, GlobalPortId]
+# Contact row of the equilibrium LP: (port a, port b, r, t1, t2, n, joint mode)
+_ContactRow = Tuple[
+    GlobalPortId,
+    GlobalPortId,
+    Tuple[float, float, float],
+    Tuple[float, float, float],
+    Tuple[float, float, float],
+    Tuple[float, float, float],
+    str,
+]
+# (inst a, inst b) -> {free endpoint -> (force, moment about that endpoint's CoM)}
+PatchWrenches = Dict[Tuple[int, int], Dict[int, Tuple[float, ...]]]
+#: Direction of gravity for a model that stands upright
+STANDARD_GRAVITY: Tuple[float, float, float] = (0.0, 0.0, -1.0)
+_ZERO_WRENCH: Tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+def _vertical_net_load(
+    load_g: float, m_x: float, m_y: float, t1_is_x: Optional[Tuple[int, ...]]
+) -> Tuple[float, float, float, float, float, float]:
+    """`patch_net_loads` entry of a vertical load: moments about world x and y go to the axes t1 and t2."""
+    if t1_is_x == (0,):
+        m_x, m_y = m_y, m_x
+    return (0.0, 0.0, load_g, m_x, m_y, 0.0)
 
 
 class FoundationPolicy(str, Enum):
@@ -105,6 +131,12 @@ class EquilibriumResult:
 
 _HIGHS_THREAD_LOCAL = threading.local()
 
+# On very large minimax LPs the interior-point run can end as "unknown" although it is almost done, and
+# dual simplex then needs minutes. A run on the same LP with its bounds scaled by 2**6 ends as optimal.
+# Above this size that run comes before simplex, below it only after simplex has failed as well.
+_RESCALED_IPM_FIRST_VARS = 40_000
+_RESCALED_IPM_BOUND_SCALE = 6
+
 
 def _get_shared_highs_lp(use_ipm: bool = False) -> Any:
     """Return a thread-local single-core `highspy.Highs` solver instance (`F12` concurrency safety)."""
@@ -130,6 +162,35 @@ def _get_shared_highs_lp(use_ipm: bool = False) -> Any:
         return h
     h_lp.clearSolver()
     return h_lp
+
+
+def _lp_digest(
+    c_obj: np.ndarray,
+    a_eq_csc: csc_matrix,
+    b_eq: np.ndarray,
+    a_ub_csc: csc_matrix,
+    b_ub: np.ndarray,
+    var_lb: np.ndarray,
+    var_ub: np.ndarray,
+    force_scipy_backend: bool,
+) -> str:
+    """SHA-256 over every array of one LP (values, sparsity pattern, bounds and backend choice)."""
+    h = hashlib.sha256(f"{a_eq_csc.shape}:{a_ub_csc.shape}:{force_scipy_backend}".encode("ascii"))
+    for arr in (
+        c_obj,
+        a_eq_csc.data,
+        a_eq_csc.indices,
+        a_eq_csc.indptr,
+        b_eq,
+        a_ub_csc.data,
+        a_ub_csc.indices,
+        a_ub_csc.indptr,
+        b_ub,
+        var_lb,
+        var_ub,
+    ):
+        h.update(np.ascontiguousarray(arr).tobytes())
+    return h.hexdigest()
 
 
 def _solve_lp_highspy_or_scipy(
@@ -193,14 +254,21 @@ def _solve_lp_highspy_or_scipy(
         lp.a_matrix_.index_ = a_comb.indices.astype(np.int32)
         lp.a_matrix_.value_ = a_comb.data.astype(np.float64)
 
-        solver_order = (True, False) if n_vars > 1200 else (False, True)
-        for idx_s, try_ipm in enumerate(solver_order):
+        solver_order: Tuple[Tuple[bool, int], ...] = ((False, 0), (True, 0))
+        if n_vars > _RESCALED_IPM_FIRST_VARS:
+            solver_order = ((True, 0), (True, _RESCALED_IPM_BOUND_SCALE), (False, 0))
+        elif n_vars > 1200:
+            solver_order = ((True, 0), (False, 0), (True, _RESCALED_IPM_BOUND_SCALE))
+        for idx_s, (try_ipm, bound_scale) in enumerate(solver_order):
             rem_h = _rem_budget()
             if rem_h is not None and rem_h <= 0.0:
                 return False, None, "BUDGET_EXCEEDED"
             h = _get_shared_highs_lp(use_ipm=try_ipm)
-            h.setOptionValue("time_limit", max(0.002, rem_h) if rem_h is not None else inf)
-            if not try_ipm:
+            # HiGHS adds up the run time of all solves of one instance and compares that sum with `time_limit`
+            h.setOptionValue("time_limit", h.getRunTime() + max(0.002, rem_h) if rem_h is not None else inf)
+            if try_ipm:
+                h.setOptionValue("user_bound_scale", bound_scale)
+            else:
                 h.setOptionValue("simplex_iteration_limit", 1800 if idx_s == 0 else 50000)
             h.passModel(lp)
             h.run()
@@ -324,6 +392,9 @@ class SparseStaticEquilibriumValidator:
                 Optional[PrimalEquilibriumWitness],
             ],
         ] = {}
+        # Solutions of the last few large LPs, keyed by the digest of the complete problem data. The
+        # solver is deterministic, so certify / export asking for the same LP again gets the same point.
+        self._lp_memo: Dict[str, Tuple[bool, Optional[np.ndarray], str]] = {}
         self.lp_solver_calls: int = 0
         self.component_cache_hits: int = 0
         self.witness_reuse_hits: int = 0
@@ -519,8 +590,11 @@ class SparseStaticEquilibriumValidator:
             ]
         ],
         lateral_accel_xy: Tuple[float, float] = (0.0, 0.0),
+        gravity_unit: Tuple[float, float, float] = STANDARD_GRAVITY,
         deadline_monotonic_s: Optional[float] = None,
         force_scipy_backend: bool = False,
+        applied_wrenches: Optional[Dict[int, Tuple[float, ...]]] = None,
+        wrench_sink: Optional[PatchWrenches] = None,
     ) -> Tuple[
         bool,
         float,
@@ -530,6 +604,11 @@ class SparseStaticEquilibriumValidator:
         str,
         Optional[PrimalEquilibriumWitness],
     ]:
+        """
+        Solve one connected component. `applied_wrenches[iid]` is an extra (force, moment about the
+        CoM) already acting on `iid`; it moves to the right-hand side. When given, `wrench_sink`
+        receives the solved wrench of every patch on each of its free endpoints.
+        """
         n_contacts = len(comp_contacts)
         if n_contacts == 0:
             return False, float("inf"), {}, {}, None, "No contacts for non-grounded component.", None
@@ -747,9 +826,11 @@ class SparseStaticEquilibriumValidator:
         b_eq = np.zeros(n_eq, dtype=np.float64)
         for inst_id, p_idx in free_idx_map.items():
             wg = weight_map[inst_id]
-            b_eq[6 * p_idx + 0] = float(lateral_accel_xy[0]) * wg
-            b_eq[6 * p_idx + 1] = float(lateral_accel_xy[1]) * wg
-            b_eq[6 * p_idx + 2] = wg
+            b_eq[6 * p_idx + 0] = (float(lateral_accel_xy[0]) - gravity_unit[0]) * wg
+            b_eq[6 * p_idx + 1] = (float(lateral_accel_xy[1]) - gravity_unit[1]) * wg
+            b_eq[6 * p_idx + 2] = -gravity_unit[2] * wg
+            if applied_wrenches is not None and inst_id in applied_wrenches:
+                b_eq[6 * p_idx : 6 * p_idx + 6] -= applied_wrenches[inst_id]
 
         eq_rows: List[int] = []
         eq_cols: List[int] = []
@@ -1014,17 +1095,30 @@ class SparseStaticEquilibriumValidator:
         )
 
         self.lp_solver_calls += 1
-        ok, sol, msg = _solve_lp_highspy_or_scipy(
-            c_obj=c_obj,
-            a_eq_csc=a_eq_csc,
-            b_eq=b_eq,
-            a_ub_csc=a_ub_csc,
-            b_ub=b_ub,
-            var_lb=var_lb,
-            var_ub=var_ub,
-            deadline_monotonic_s=deadline_monotonic_s,
-            force_scipy_backend=force_scipy_backend,
+        lp_key = (
+            _lp_digest(c_obj, a_eq_csc, b_eq, a_ub_csc, b_ub, var_lb, var_ub, force_scipy_backend)
+            if n_vars > 1200
+            else None
         )
+        memo = self._lp_memo.get(lp_key) if lp_key is not None else None
+        if memo is not None:
+            ok, sol, msg = memo
+        else:
+            ok, sol, msg = _solve_lp_highspy_or_scipy(
+                c_obj=c_obj,
+                a_eq_csc=a_eq_csc,
+                b_eq=b_eq,
+                a_ub_csc=a_ub_csc,
+                b_ub=b_ub,
+                var_lb=var_lb,
+                var_ub=var_ub,
+                deadline_monotonic_s=deadline_monotonic_s,
+                force_scipy_backend=force_scipy_backend,
+            )
+            if lp_key is not None and ok:
+                while len(self._lp_memo) >= 4:
+                    self._lp_memo.pop(next(iter(self._lp_memo)), None)
+                self._lp_memo[lp_key] = (ok, sol, msg)
         if not ok or sol is None:
             if msg == "BUDGET_EXCEEDED":
                 return False, float("inf"), {}, {}, None, "BUDGET_EXCEEDED", None
@@ -1036,6 +1130,31 @@ class SparseStaticEquilibriumValidator:
         max_ub_viol = (
             float(np.max(a_ub_csc.dot(sol) - b_ub)) if b_ub.shape[0] > 0 else 0.0
         )
+
+        if wrench_sink is not None:
+            for ps_w in patch_specs:
+                fb_w = 6 * ps_w[2][0]
+                tb_w = torque_offset + 6 * ps_w[3]
+                ia_w, ib_w, r_w, t1_w, t2_w, n_w = force_nodes[ps_w[2][0]][:6]
+                s1, s2, sn = (float(sol[fb_w + 2 * a] - sol[fb_w + 2 * a + 1]) for a in range(3))
+                m1, m2, mn = (float(sol[tb_w + 2 * a] - sol[tb_w + 2 * a + 1]) for a in range(3))
+                fw = [s1 * t1_w[a] + s2 * t2_w[a] + sn * n_w[a] for a in range(3)]
+                mw = [m1 * t1_w[a] + m2 * t2_w[a] + mn * n_w[a] for a in range(3)]
+                per_end = wrench_sink.setdefault(ps_w[0], {})
+                for sg_w, end_w in ((1.0, ia_w), (-1.0, ib_w)):
+                    if end_w not in free_idx_map:
+                        continue
+                    com_w = com_map[end_w]
+                    dx, dy, dz = r_w[0] - com_w[0], r_w[1] - com_w[1], r_w[2] - com_w[2]
+                    prev_w = per_end.get(end_w, _ZERO_WRENCH)
+                    per_end[end_w] = (
+                        prev_w[0] + sg_w * fw[0],
+                        prev_w[1] + sg_w * fw[1],
+                        prev_w[2] + sg_w * fw[2],
+                        prev_w[3] + sg_w * (dy * fw[2] - dz * fw[1] + mw[0]),
+                        prev_w[4] + sg_w * (dz * fw[0] - dx * fw[2] + mw[1]),
+                        prev_w[5] + sg_w * (dx * fw[1] - dy * fw[0] + mw[2]),
+                    )
 
         utilizations: Dict[ContactEdgeKey, float] = {}
         weakest_key: Optional[ContactEdgeKey] = None
@@ -1166,15 +1285,77 @@ class SparseStaticEquilibriumValidator:
             return "axle"
         return "rigid_clutch"
 
+    @staticmethod
+    def _table_contacts(gid: int, placed: Any) -> List[_ContactRow]:
+        """Four unilateral bearing nodes at the footprint corners of a part standing on the table."""
+        xmin = float(min(b.xmin for b in placed.world_boxes))
+        xmax = float(max(b.xmax for b in placed.world_boxes))
+        ymin = float(min(b.ymin for b in placed.world_boxes))
+        ymax = float(max(b.ymax for b in placed.world_boxes))
+        zmin = float(min(b.zmin for b in placed.world_boxes))
+        # `_solve_subassembly_component` applies +f_dirs to endpoint a and -f_dirs to endpoint b, and
+        # f_dirs[5] = -n is compression. With a = gid and b = the immovable table (-1 - k),
+        # n = (0, 0, -1) makes compression push `gid` up.
+        return [
+            (
+                (gid, -100 - c_k),
+                (-1 - c_k, 0),
+                c_pt,
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, -1.0),
+                "table_friction",
+            )
+            for c_k, c_pt in enumerate(
+                ((xmin, ymin, zmin), (xmax, ymin, zmin), (xmin, ymax, zmin), (xmax, ymax, zmin))
+            )
+        ]
+
+    def _port_contact(self, parts: Dict[int, Any], key: ContactEdgeKey) -> _ContactRow:
+        """Contact row of one mated port pair (`key` in ascending port-id order)."""
+        (inst_a, pid_a), (inst_b, pid_b) = key
+        placed_a = parts[inst_a]
+        placed_b = parts[inst_b]
+        prim_a = get_brick_primitive(placed_a.part_id)
+        prim_b = get_brick_primitive(placed_b.part_id)
+        spec_a = prim_a.ports[pid_a]
+        spec_b = prim_b.ports[pid_b]
+
+        cont_pose_a = getattr(placed_a, "continuous_pose", None)
+        if cont_pose_a is not None:
+            l_pos = np.array(spec_a.local_frame.pos, dtype=np.float64)
+            w_pos_arr = cont_pose_a.transform_point(l_pos)
+            w_rot = cont_pose_a.rot_matrix @ spec_a.local_frame.rot_matrix.astype(np.float64)
+            x_ax = w_rot[:, 0]
+            y_ax = w_rot[:, 1]
+            z_ax = w_rot[:, 2]
+            w_pos_f = (float(w_pos_arr[0]), float(w_pos_arr[1]), float(w_pos_arr[2]))
+        else:
+            w_frame_a = placed_a.pose.compose(spec_a.local_frame)
+            w_pos = w_frame_a.pos
+            w_pos_f = (float(w_pos[0]), float(w_pos[1]), float(w_pos[2]))
+            x_ax = w_frame_a.x_axis
+            y_ax = w_frame_a.y_axis
+            z_ax = w_frame_a.z_axis
+
+        pol_sign = float(int(spec_a.polarity))
+        n_vec = (pol_sign * float(z_ax[0]), pol_sign * float(z_ax[1]), pol_sign * float(z_ax[2]))
+        t1_vec = (float(x_ax[0]), float(x_ax[1]), float(x_ax[2]))
+        t2_vec = (float(y_ax[0]), float(y_ax[1]), float(y_ax[2]))
+        joint_mode = self._classify_joint_mode(spec_a.connector_type, spec_b.connector_type)
+        return (key[0], key[1], w_pos_f, t1_vec, t2_vec, n_vec, joint_mode)
+
     def evaluate(
         self,
         state: AssemblyState,
         use_component_cache: bool = True,
         foundation_policy: FoundationPolicy | str = FoundationPolicy.CLUTCHED_BASEPLATE,
         lateral_accel_xy: Tuple[float, float] = (0.0, 0.0),
+        gravity_unit: Tuple[float, float, float] = STANDARD_GRAVITY,
         ground_plane_z_ldu: Optional[float] = None,
         deadline_monotonic_s: Optional[float] = None,
         _force_scipy_backend: bool = False,
+        _wrench_sink: Optional[PatchWrenches] = None,
     ) -> EquilibriumResult:
         """
         Solve the coupled 6-DoF static equilibrium LP for `state` across all connected
@@ -1265,8 +1446,10 @@ class SparseStaticEquilibriumValidator:
         # table friction, or lateral acceleration is present.
         if (
             len(free_insts) >= 48
+            and _wrench_sink is None
             and fp_enum == FoundationPolicy.CLUTCHED_BASEPLATE
             and lateral_accel_xy == (0.0, 0.0)
+            and gravity_unit == STANDARD_GRAVITY
             and not any(getattr(parts[iid], "continuous_pose", None) is not None for iid in free_insts)
         ):
             ordered_free = sorted(
@@ -1314,8 +1497,9 @@ class SparseStaticEquilibriumValidator:
                     if ue_f > max_edge_u:
                         max_edge_u = ue_f
                         weakest_fast = ekey
+                t1_is_x = {hop[1]: hop[-2] for hops in plumb_hop_cache.values() for hop in hops}
                 net_loads_fast = {
-                    pk_f: (0.0, 0.0, vals_f[0], vals_f[1], vals_f[2], 0.0)
+                    pk_f: _vertical_net_load(vals_f[0], vals_f[1], vals_f[2], t1_is_x.get(pk_f))
                     for pk_f, vals_f in plumb_deltas.items()
                 }
                 witness_fast = PrimalEquilibriumWitness(
@@ -1343,8 +1527,6 @@ class SparseStaticEquilibriumValidator:
                 )
                 self._last_state_version = state.state_version
                 self._last_result = fast_res
-                self._last_plumb_state_version = state.state_version
-                self._last_plumb_hop_cache = plumb_hop_cache
                 return fast_res
 
         free_set = set(free_insts)
@@ -1371,10 +1553,6 @@ class SparseStaticEquilibriumValidator:
             for gid, gp in parts.items():
                 if not gp.is_grounded:
                     continue
-                xmin = float(min(b.xmin for b in gp.world_boxes))
-                xmax = float(max(b.xmax for b in gp.world_boxes))
-                ymin = float(min(b.ymin for b in gp.world_boxes))
-                ymax = float(max(b.ymax for b in gp.world_boxes))
                 zmin = float(min(b.zmin for b in gp.world_boxes))
                 if abs(zmin - eff_ground_z) > 0.25:
                     return EquilibriumResult(
@@ -1394,80 +1572,25 @@ class SparseStaticEquilibriumValidator:
                         interface_model=self.patch_interface_model,
                         ground_plane_z_ldu=eff_ground_z,
                     )
-                corners = (
-                    (xmin, ymin, zmin),
-                    (xmax, ymin, zmin),
-                    (xmin, ymax, zmin),
-                    (xmax, ymax, zmin),
-                )
-                for c_k, c_pt in enumerate(corners):
-                    # n_vec = (0, 0, -1) on (-1 -> gid) so endpoint_idx=1 (gid) has sign=-1:
-                    # f_comp (v_i=5, -n_vec=(0,0,+1)) * sign(-1) -> wait: let's match sign convention!
-                    # In _solve_subassembly_component:
-                    # f_dirs[4] = n_v (tension), f_dirs[5] = -n_v (compression).
-                    # On endpoint 0 (ia): force is +f_dirs; on endpoint 1 (ib): force is -f_dirs.
-                    # So if ia = gid and ib = -1 (immovable table), compression f_dirs[5] = -n_v acts
-                    # as +(-n_v) on gid! Setting n_v = (0, 0, -1) gives f_dirs[5] = (0, 0, +1) upward
-                    # normal reaction on `gid`!
-                    c_idx = len(all_contacts)
-                    all_contacts.append(
-                        (
-                            (gid, -100 - c_k),
-                            (-1 - c_k, 0),
-                            c_pt,
-                            (1.0, 0.0, 0.0),
-                            (0.0, 1.0, 0.0),
-                            (0.0, 0.0, -1.0),
-                            "table_friction",
-                        )
-                    )
-                    inst_to_contact_indices[gid].append(c_idx)
+                for row in self._table_contacts(gid, gp):
+                    inst_to_contact_indices[gid].append(len(all_contacts))
+                    all_contacts.append(row)
 
         for gpid_a, gpid_b in matched.items():
             key: ContactEdgeKey = (gpid_a, gpid_b) if gpid_a < gpid_b else (gpid_b, gpid_a)
             if key in seen_edges:
                 continue
             seen_edges.add(key)
-            inst_a, pid_a = key[0]
-            inst_b, pid_b = key[1]
+            inst_a = key[0][0]
+            inst_b = key[1][0]
             a_free = inst_a in free_set
             b_free = inst_b in free_set
             if not a_free and not b_free:
                 # Contact strictly between two grounded parts carries zero active constraint
                 continue
 
-            placed_a = parts[inst_a]
-            placed_b = parts[inst_b]
-            prim_a = get_brick_primitive(placed_a.part_id)
-            prim_b = get_brick_primitive(placed_b.part_id)
-            spec_a = prim_a.ports[pid_a]
-            spec_b = prim_b.ports[pid_b]
-
-            cont_pose_a = getattr(placed_a, "continuous_pose", None)
-            if cont_pose_a is not None:
-                l_pos = np.array(spec_a.local_frame.pos, dtype=np.float64)
-                w_pos_arr = cont_pose_a.transform_point(l_pos)
-                w_rot = cont_pose_a.rot_matrix @ spec_a.local_frame.rot_matrix.astype(np.float64)
-                x_ax = w_rot[:, 0]
-                y_ax = w_rot[:, 1]
-                z_ax = w_rot[:, 2]
-                w_pos_f = (float(w_pos_arr[0]), float(w_pos_arr[1]), float(w_pos_arr[2]))
-            else:
-                w_frame_a = placed_a.pose.compose(spec_a.local_frame)
-                w_pos = w_frame_a.pos
-                w_pos_f = (float(w_pos[0]), float(w_pos[1]), float(w_pos[2]))
-                x_ax = w_frame_a.x_axis
-                y_ax = w_frame_a.y_axis
-                z_ax = w_frame_a.z_axis
-
-            pol_sign = float(int(spec_a.polarity))
-            n_vec = (pol_sign * float(z_ax[0]), pol_sign * float(z_ax[1]), pol_sign * float(z_ax[2]))
-            t1_vec = (float(x_ax[0]), float(x_ax[1]), float(x_ax[2]))
-            t2_vec = (float(y_ax[0]), float(y_ax[1]), float(y_ax[2]))
-            joint_mode = self._classify_joint_mode(spec_a.connector_type, spec_b.connector_type)
-
             c_idx = len(all_contacts)
-            all_contacts.append((key[0], key[1], w_pos_f, t1_vec, t2_vec, n_vec, joint_mode))
+            all_contacts.append(self._port_contact(parts, key))
             if a_free:
                 inst_to_contact_indices[inst_a].append(c_idx)
             if b_free:
@@ -1524,9 +1647,11 @@ class SparseStaticEquilibriumValidator:
             has_continuous = any(getattr(parts[iid], "continuous_pose", None) is not None for iid in comp_nodes)
             if (
                 use_component_cache
+                and _wrench_sink is None
                 and not has_continuous
                 and fp_enum != FoundationPolicy.TABLE_FRICTION_ONLY
                 and lateral_accel_xy == (0.0, 0.0)
+                and gravity_unit == STANDARD_GRAVITY
             ):
                 node_sig = tuple(
                     (iid, parts[iid].part_id, parts[iid].pose.rot_id, parts[iid].pose.pos)
@@ -1545,7 +1670,7 @@ class SparseStaticEquilibriumValidator:
                     )
                     for c in comp_contacts
                 )
-                cache_key = (fp_str, self.patch_interface_model, node_sig, edge_sig)
+                cache_key = (fp_str, self.patch_interface_model, LEGACY_PART_DATA_ACTIVE.get(), node_sig, edge_sig)
                 cached_entry = self._component_cache.get(cache_key)
             else:
                 cached_entry = None
@@ -1559,8 +1684,10 @@ class SparseStaticEquilibriumValidator:
                     comp_nodes,
                     comp_contacts,
                     lateral_accel_xy=lateral_accel_xy,
+                    gravity_unit=gravity_unit,
                     deadline_monotonic_s=deadline_monotonic_s,
                     force_scipy_backend=_force_scipy_backend,
+                    wrench_sink=_wrench_sink,
                 )
                 if (
                     cache_key is not None
@@ -1644,6 +1771,177 @@ class SparseStaticEquilibriumValidator:
         self._last_result = result
         return result
 
+    def _vertical_stud_hops(
+        self, state: AssemblyState, cid: int, hop_cache: Optional[Dict[int, Any]] = None
+    ) -> Tuple[Any, ...]:
+        """
+        Horizontal stud patches of part `cid`, one entry per neighbour above or below, with the same
+        centroid, bearing half-spans and moment capacities as the patch rows of the LP.
+
+        The LP reads the pressing direction of a joint from its port axis. Some compiled parts have reversed
+        port records, so that a part resting on a joint pulls on it. A neighbour with a port axis that is not
+        vertical, or that contradicts the order of the boxes, gets no entry: the complete LP decides.
+        """
+        parts = state._parts
+        matched = state._matched_ports
+        f_tens_max = self.clutch_force_capacity_grams
+        f_shear_max = self.clutch_force_capacity_grams
+        m_max = self.clutch_force_capacity_grams * self.moment_arm_capacity_ldu
+        c_hops = hop_cache.get(cid) if hop_cache is not None else None
+        if c_hops is not None:
+            return c_hops
+        cp = parts[cid]
+        cur_zmin = min(b.zmin for b in cp.world_boxes)
+        cur_zmax = max(b.zmax for b in cp.world_boxes)
+        by_nbr: Dict[int, List[Tuple[float, float, float]]] = {}
+        nbr_is_tens: Dict[int, bool] = {}
+        mixed_nbrs: Set[int] = set()
+        # The LP states patch moments about the port axes of the lower instance id: 1 if t1 is world x
+        t1_axes: Dict[int, Set[int]] = {}
+        from topo_brick.interface.port_manifold import _get_placed_world_ports
+
+        for pid_loc, wf, pol_c, ctype_c in _get_placed_world_ports(cp.part_id, cp.pose):
+            other = matched.get((cid, pid_loc))
+            if other is None:
+                continue
+            nbr_id = other[0]
+            if (
+                ctype_c not in (ConnectorType.STANDARD_STUD, ConnectorType.HOLLOW_STUD)
+                or abs(wf.z_axis[2]) != 1
+            ):
+                mixed_nbrs.add(nbr_id)
+                continue
+            nbr_p = parts[nbr_id]
+            nbr_ports = get_brick_primitive(nbr_p.part_id).ports
+            nbr_zmax = max(b.zmax for b in nbr_p.world_boxes)
+            nbr_zmin = min(b.zmin for b in nbr_p.world_boxes)
+            if nbr_zmax <= cur_zmin:
+                nbr_is_tens[nbr_id] = False
+            elif nbr_zmin >= cur_zmax:
+                nbr_is_tens[nbr_id] = True
+            else:
+                continue
+            # Same normal as `_port_contact`: it belongs to the lower id, which compression pushes along -n
+            if cid < nbr_id:
+                axis_frame, press_z = wf, -int(pol_c) * wf.z_axis[2]
+            else:
+                port_n = nbr_ports[other[1]]
+                axis_frame = nbr_p.pose.compose(port_n.local_frame)
+                press_z = int(port_n.polarity) * axis_frame.z_axis[2]
+            if press_z != (-1 if nbr_is_tens[nbr_id] else 1):
+                mixed_nbrs.add(nbr_id)
+                continue
+            by_nbr.setdefault(nbr_id, []).append(
+                (float(wf.pos[0]), float(wf.pos[1]), float(wf.pos[2]))
+            )
+            t1_axes.setdefault(nbr_id, set()).add(abs(int(axis_frame.x_axis[0])))
+
+        tot_vc = sum(float(b.volume_ldu3) for b in cp.world_boxes)
+        ccx_loc = sum(float(b.volume_ldu3) * 0.5 * (b.xmin + b.xmax) for b in cp.world_boxes) / max(tot_vc, 1.0)
+        ccy_loc = sum(float(b.volume_ldu3) * 0.5 * (b.ymin + b.ymax) for b in cp.world_boxes) / max(tot_vc, 1.0)
+        built_hops: List[Any] = []
+        for nbr_id, pts in by_nbr.items():
+            # In the LP such a pair is not one stud patch that is pressed by a load from above
+            if nbr_id in mixed_nbrs or (len(pts) >= 2 and not self.enable_patch_constraints):
+                continue
+            xmin_p = min(pt[0] for pt in pts) - 10.0
+            xmax_p = max(pt[0] for pt in pts) + 10.0
+            ymin_p = min(pt[1] for pt in pts) - 10.0
+            ymax_p = max(pt[1] for pt in pts) + 10.0
+            np_o = parts[nbr_id]
+            t_key = (np_o.pose.pos, np_o.pose.rot_id, np_o.part_id)
+            pkey_n = (min(cid, nbr_id), max(cid, nbr_id))
+            k_cnt_n = float(len(pts))
+            rx_n = sum(pt[0] for pt in pts) / k_cnt_n
+            ry_n = sum(pt[1] for pt in pts) / k_cnt_n
+            rz_n = sum(pt[2] for pt in pts) / k_cnt_n
+            dus_n = [pt[0] - rx_n for pt in pts]
+            dvs_n = [pt[1] - ry_n for pt in pts]
+            h_u_n = max(abs(du) for du in dus_n)
+            h_v_n = max(abs(dv) for dv in dvs_n)
+            hb_u_n, hb_v_n, cap_m1_n, cap_m2_n, cap_mn_n = self._decomposed_patch_moment_caps(
+                k_cnt_n, h_u_n, h_v_n, dus_n, dvs_n, f_tens_max, f_shear_max, m_max
+            )
+            ov_n = self._compute_patch_overlap_half_spans(
+                parts[pkey_n[0]], parts[pkey_n[1]], rx_n, ry_n, rz_n, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+            )
+            if ov_n is not None:
+                hb_u_n = min(hb_u_n, ov_n[0])
+                hb_v_n = min(hb_v_n, ov_n[1])
+            built_hops.append(
+                (
+                    nbr_id,
+                    pkey_n,
+                    k_cnt_n,
+                    rx_n,
+                    ry_n,
+                    rz_n,
+                    hb_u_n,
+                    hb_v_n,
+                    cap_m1_n,
+                    cap_m2_n,
+                    cap_mn_n,
+                    ccx_loc,
+                    ccy_loc,
+                    xmin_p,
+                    xmax_p,
+                    ymin_p,
+                    ymax_p,
+                    t_key,
+                    tuple(sorted(t1_axes[nbr_id])),
+                    nbr_is_tens[nbr_id],
+                )
+            )
+        c_hops = tuple(built_hops)
+        if hop_cache is not None:
+            hop_cache[cid] = c_hops
+        return c_hops
+
+    def _vertical_load_utilization(
+        self, hop: Tuple[Any, ...], load_g: float, qx: float, qy: float
+    ) -> Tuple[float, float, float]:
+        """LP utilization of one patch under a compression `load_g` at `(qx, qy)`, and its two moments."""
+        k_cnt, rx, ry = hop[2:5]
+        hb_u, hb_v, cap_m1, cap_m2 = hop[6:10]
+        m1 = (qy - ry) * load_g
+        m2 = -(qx - rx) * load_g
+        u_force = load_g / (k_cnt * self.clutch_force_capacity_grams * self.normal_crush_ratio)
+        if k_cnt == 1.0:
+            m_max = self.clutch_force_capacity_grams * self.moment_arm_capacity_ldu
+            return u_force + (abs(m1) + abs(m2)) / m_max, m1, m2
+        u_t1 = (abs(m1) - hb_v * load_g) / cap_m1
+        u_t2 = (abs(m2) - hb_u * load_g) / cap_m2
+        return max(u_force, u_t1, u_t2), m1, m2
+
+    def table_rest_ok(self, placed: Any, ground_z: float) -> bool:
+        """
+        True if `placed`, standing on the table with nothing on it, satisfies the table rows of the LP: its
+        CoM lies over a box that touches the table, and no footprint corner exceeds the crush limit.
+        """
+        bxs = placed.world_boxes
+        if not bxs or abs(float(min(b.zmin for b in bxs)) - ground_z) > 0.25:
+            return False
+        tot_v = max(sum(float(b.volume_ldu3) for b in bxs), 1.0)
+        qx = sum(float(b.volume_ldu3) * 0.5 * (b.xmin + b.xmax) for b in bxs) / tot_v
+        qy = sum(float(b.volume_ldu3) * 0.5 * (b.ymin + b.ymax) for b in bxs) / tot_v
+        if not any(
+            abs(float(b.zmin) - ground_z) <= 0.25
+            and (b.xmin + 0.5) <= qx <= (b.xmax - 0.5)
+            and (b.ymin + 0.5) <= qy <= (b.ymax - 0.5)
+            for b in bxs
+        ):
+            return False
+        w_g = (
+            float(self.use_uniform_brick_weight_grams)
+            if self.use_uniform_brick_weight_grams is not None
+            else float(get_brick_primitive(placed.part_id).mass_grams)
+        )
+        x0, x1 = float(min(b.xmin for b in bxs)), float(max(b.xmax for b in bxs))
+        y0, y1 = float(min(b.ymin for b in bxs)), float(max(b.ymax for b in bxs))
+        a_x, a_y = (qx - x0) / (x1 - x0), (qy - y0) / (y1 - y0)
+        corner = w_g * max(a_x, 1.0 - a_x) * max(a_y, 1.0 - a_y)
+        return corner <= self.clutch_force_capacity_grams * self.normal_crush_ratio * (1.0 - 1e-5)
+
     def can_extend_plumb_primal_witness(
         self,
         state: AssemblyState,
@@ -1675,20 +1973,11 @@ class SparseStaticEquilibriumValidator:
             self.witness_fallback_count += 1
             return False, float("inf")
         if new_p.is_grounded:
-            if foundation_policy == FoundationPolicy.TABLE_FRICTION_ONLY:
-                # Under TABLE_FRICTION_ONLY, a grounded brick rests with zero tension iff its CoM lies
-                # strictly inside its own ground_plane_z_ldu table contact rectangle!
-                tv_g = sum(float(b.volume_ldu3) for b in new_p.world_boxes)
-                gx_c = sum(float(b.volume_ldu3) * 0.5 * (b.xmin + b.xmax) for b in new_p.world_boxes) / max(tv_g, 1.0)
-                gy_c = sum(float(b.volume_ldu3) * 0.5 * (b.ymin + b.ymax) for b in new_p.world_boxes) / max(tv_g, 1.0)
-                if not any(
-                    abs(float(b.zmin) - eff_ground_z) <= 0.25
-                    and (b.xmin + 0.5) <= gx_c <= (b.xmax - 0.5)
-                    and (b.ymin + 0.5) <= gy_c <= (b.ymax - 0.5)
-                    for b in new_p.world_boxes
-                ):
-                    self.witness_fallback_count += 1
-                    return False, float("inf")
+            if foundation_policy == FoundationPolicy.TABLE_FRICTION_ONLY and not self.table_rest_ok(
+                new_p, eff_ground_z
+            ):
+                self.witness_fallback_count += 1
+                return False, float("inf")
             self.witness_reuse_hits += 1
             return True, (base_witness.eta_value if base_witness is not None else 0.0)
 
@@ -1712,98 +2001,6 @@ class SparseStaticEquilibriumValidator:
         f_shear_max = self.clutch_force_capacity_grams
         m_max = self.clutch_force_capacity_grams * self.moment_arm_capacity_ldu
 
-        matched = state._matched_ports
-
-        def _get_or_build_hops(cid: int) -> Tuple[Any, ...]:
-            c_hops = hop_cache.get(cid) if hop_cache is not None else None
-            if c_hops is not None:
-                return c_hops
-            cp = parts[cid]
-            cur_zmin = min(b.zmin for b in cp.world_boxes)
-            cur_zmax = max(b.zmax for b in cp.world_boxes)
-            by_nbr: Dict[int, List[Tuple[float, float, float]]] = {}
-            nbr_is_tens: Dict[int, bool] = {}
-            from topo_brick.interface.port_manifold import _get_placed_world_ports
-
-            for pid_loc, wf, _, ctype_c in _get_placed_world_ports(cp.part_id, cp.pose):
-                if ctype_c not in (ConnectorType.STANDARD_STUD, ConnectorType.HOLLOW_STUD):
-                    continue
-                if abs(wf.z_axis[2]) != 1:
-                    continue
-                other = matched.get((cid, pid_loc))
-                if other is None:
-                    continue
-                nbr_id = other[0]
-                nbr_p = parts[nbr_id]
-                nbr_zmax = max(b.zmax for b in nbr_p.world_boxes)
-                nbr_zmin = min(b.zmin for b in nbr_p.world_boxes)
-                if nbr_zmax <= cur_zmin:
-                    nbr_is_tens[nbr_id] = False
-                elif nbr_zmin >= cur_zmax:
-                    nbr_is_tens[nbr_id] = True
-                else:
-                    continue
-                by_nbr.setdefault(nbr_id, []).append(
-                    (float(wf.pos[0]), float(wf.pos[1]), float(wf.pos[2]))
-                )
-
-            tot_vc = sum(float(b.volume_ldu3) for b in cp.world_boxes)
-            ccx_loc = sum(float(b.volume_ldu3) * 0.5 * (b.xmin + b.xmax) for b in cp.world_boxes) / max(tot_vc, 1.0)
-            ccy_loc = sum(float(b.volume_ldu3) * 0.5 * (b.ymin + b.ymax) for b in cp.world_boxes) / max(tot_vc, 1.0)
-            built_hops: List[Any] = []
-            for nbr_id, pts in by_nbr.items():
-                xmin_p = min(pt[0] for pt in pts) - 10.0
-                xmax_p = max(pt[0] for pt in pts) + 10.0
-                ymin_p = min(pt[1] for pt in pts) - 10.0
-                ymax_p = max(pt[1] for pt in pts) + 10.0
-                np_o = parts[nbr_id]
-                t_key = (np_o.pose.pos, np_o.pose.rot_id, np_o.part_id)
-                pkey_n = (min(cid, nbr_id), max(cid, nbr_id))
-                k_cnt_n = float(len(pts))
-                rx_n = sum(pt[0] for pt in pts) / k_cnt_n
-                ry_n = sum(pt[1] for pt in pts) / k_cnt_n
-                rz_n = sum(pt[2] for pt in pts) / k_cnt_n
-                dus_n = [pt[0] - rx_n for pt in pts]
-                dvs_n = [pt[1] - ry_n for pt in pts]
-                h_u_n = max(abs(du) for du in dus_n)
-                h_v_n = max(abs(dv) for dv in dvs_n)
-                hb_u_n, hb_v_n, cap_m1_n, cap_m2_n, cap_mn_n = self._decomposed_patch_moment_caps(
-                    k_cnt_n, h_u_n, h_v_n, dus_n, dvs_n, f_tens_max, f_shear_max, m_max
-                )
-                ov_n = self._compute_patch_overlap_half_spans(
-                    parts[pkey_n[0]], parts[pkey_n[1]], rx_n, ry_n, rz_n, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
-                )
-                if ov_n is not None:
-                    hb_u_n = min(hb_u_n, ov_n[0])
-                    hb_v_n = min(hb_v_n, ov_n[1])
-                built_hops.append(
-                    (
-                        nbr_id,
-                        pkey_n,
-                        k_cnt_n,
-                        rx_n,
-                        ry_n,
-                        rz_n,
-                        hb_u_n,
-                        hb_v_n,
-                        cap_m1_n,
-                        cap_m2_n,
-                        cap_mn_n,
-                        ccx_loc,
-                        ccy_loc,
-                        xmin_p,
-                        xmax_p,
-                        ymin_p,
-                        ymax_p,
-                        t_key,
-                        nbr_is_tens[nbr_id],
-                    )
-                )
-            c_hops = tuple(built_hops)
-            if hop_cache is not None:
-                hop_cache[cid] = c_hops
-            return c_hops
-
         def _eval_table_grounding(
             g_id: int,
             ray_w: float,
@@ -1817,12 +2014,22 @@ class SparseStaticEquilibriumValidator:
             gr_bxs = [b for b in gp.world_boxes if abs(float(b.zmin) - eff_ground_z) <= 0.25]
             if not gr_bxs:
                 return None
+            # Neither this weight nor, before the first LP, the load on the table is in the witness yet
+            own_g = (
+                float(self.use_uniform_brick_weight_grams)
+                if self.use_uniform_brick_weight_grams is not None
+                else float(get_brick_primitive(gp.part_id).mass_grams)
+            )
             if any(
                 (b.xmin + 1.0) <= ray_x <= (b.xmax - 1.0) and (b.ymin + 1.0) <= ray_y <= (b.ymax - 1.0)
                 for b in gr_bxs
             ):
                 if base_witness is None:
-                    return []
+                    sum_key = (-5, g_id)
+                    prev_sum = extra_loads.get(sum_key, patch_comp_loads.get(sum_key, (0.0, 0.0, 0.0)))[0]
+                    if prev_sum + ray_w + own_g > f_comp_max * (1.0 - 1e-5):
+                        return None
+                    return [(sum_key, (prev_sum + ray_w, 0.0, 0.0), 0.0)]
             elif base_witness is None:
                 return None
 
@@ -1840,6 +2047,7 @@ class SparseStaticEquilibriumValidator:
                 (xmin_g, ymax_g),
                 (xmax_g, ymax_g),
             )
+            base_shs: List[float] = []
             base_cps: List[float] = []
             cur_cps: List[float] = []
             f_prev = 0.0
@@ -1847,13 +2055,14 @@ class SparseStaticEquilibriumValidator:
             wy_prev = 0.0
             for c_k in range(4):
                 pk_t = (-1 - c_k, g_id)
-                b_cp = base_witness.patch_net_loads.get(pk_t, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))[2]
+                b_sh, _, b_cp = base_witness.patch_net_loads.get(pk_t, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0))[:3]
                 p_dc = (
                     extra_loads[pk_t][0]
                     if pk_t in extra_loads
                     else patch_comp_loads.get(pk_t, (0.0, 0.0, 0.0))[0]
                 )
                 c_tot = b_cp + p_dc
+                base_shs.append(b_sh)
                 base_cps.append(b_cp)
                 cur_cps.append(c_tot)
                 f_prev += c_tot
@@ -1881,7 +2090,9 @@ class SparseStaticEquilibriumValidator:
                 if tot_cp_t < -1e-9:
                     return None
                 u_t = max(0.0, tot_cp_t) / f_comp_max
-                if u_t > 1.0 - 1e-5:
+                if u_t + own_g / f_comp_max > 1.0 - 1e-5:
+                    return None
+                if base_shs[c_k] > self.table_friction_coeff * max(0.0, tot_cp_t) + 1e-6:
                     return None
                 new_dc = tot_cp_t - base_cps[c_k]
                 tbl_updates.append((pk_t, (new_dc, 0.0, 0.0), u_t))
@@ -1896,7 +2107,7 @@ class SparseStaticEquilibriumValidator:
             inc_ref: Tuple[float, float, float],
             extra_loads: Optional[Dict[Tuple[int, int], Tuple[float, float, float]]] = None,
         ) -> Optional[Tuple[Tuple[int, int], Tuple[float, float, float], float, float]]:
-            is_tens_h = bool(hop_entry[18]) if len(hop_entry) > 18 else False
+            is_tens_h = bool(hop_entry[-1])
             if (is_tens_h or ray_w < 0.0) and base_witness is None:
                 return None
             (
@@ -1943,11 +2154,17 @@ class SparseStaticEquilibriumValidator:
             tot_tn = max(0.0, -net_new)
             acc_dc = tot_cp - base_nl[2]
             acc_dt = tot_tn - base_nl[1]
-            acc_dmx = prev_dmx + d_mx
-            acc_dmy = prev_dmy + d_my
+            # Moments act on the upper part of the patch; a hanging load pulls the other way
+            acc_dmx = prev_dmx + (-d_mx if is_tens_h else d_mx)
+            acc_dmy = prev_dmy + (-d_my if is_tens_h else d_my)
             tot_sh = base_nl[0]
-            tot_abs_m1 = abs(base_nl[3]) + abs(acc_dmx)
-            tot_abs_m2 = abs(base_nl[4]) + abs(acc_dmy)
+            base_mx, base_my = abs(base_nl[3]), abs(base_nl[4])
+            if hop_entry[-2] == (0,):
+                base_mx, base_my = base_my, base_mx
+            elif hop_entry[-2] != (1,):
+                base_mx = base_my = max(base_mx, base_my)
+            tot_abs_m1 = base_mx + abs(acc_dmx)
+            tot_abs_m2 = base_my + abs(acc_dmy)
             tot_abs_mn = abs(base_nl[5])
             if k_cnt_h == 1.0:
                 u_p = (
@@ -1961,7 +2178,8 @@ class SparseStaticEquilibriumValidator:
                 u_force = (tot_sh / f_shear_max + tot_tn / f_tens_max + tot_cp / f_comp_max) / k_cnt_h
                 u_sh = max(
                     0.0,
-                    (tot_sh - self.coulomb_friction_coeff * max(0.0, tot_cp - tot_tn))
+                    # Pull takes friction away, as in the LP row
+                    (tot_sh - self.coulomb_friction_coeff * (tot_cp - tot_tn))
                     / (k_p_eff * f_shear_max),
                 )
                 u_t1 = max(0.0, (tot_abs_m1 - hb_v_h * max(0.0, tot_cp - tot_tn)) / cap_m1_h)
@@ -1992,7 +2210,7 @@ class SparseStaticEquilibriumValidator:
             inc_fz_r = -ray_w
             inc_ref_r = (ray_x, ray_y, start_z)
             while not parts[cur_r].is_grounded:
-                c_hops_r = _get_or_build_hops(cur_r)
+                c_hops_r = self._vertical_stud_hops(state, cur_r, hop_cache)
                 best_hop_r = None
                 ranked_hops_r: List[Tuple[Any, Any]] = []
                 for h_ent in c_hops_r:
@@ -2001,7 +2219,7 @@ class SparseStaticEquilibriumValidator:
                         continue
                     rx_r, ry_r = h_ent[3], h_ent[4]
                     xmin_p, xmax_p, ymin_p, ymax_p, t_key = h_ent[13:18]
-                    is_tens_r = 1 if (len(h_ent) > 18 and h_ent[18]) else 0
+                    is_tens_r = 1 if h_ent[-1] else 0
                     dx = max(xmin_p - ray_x, 0.0, ray_x - xmax_p)
                     dy = max(ymin_p - ray_y, 0.0, ray_y - ymax_p)
                     sc_k = (is_tens_r, round(dx * dx + dy * dy, 6), round((ray_x - rx_r) ** 2 + (ray_y - ry_r) ** 2, 6), t_key)
@@ -2192,125 +2410,96 @@ class SparseStaticEquilibriumValidator:
         state: AssemblyState,
         foundation_policy: FoundationPolicy = FoundationPolicy.CLUTCHED_BASEPLATE,
         ground_plane_z_ldu: Optional[float] = None,
+        out_witness: Optional[List[PrimalEquilibriumWitness]] = None,
     ) -> Tuple[bool, float]:
         """
-        Exact O(N) top-down 1-or-2-pier zero-tension bearing compression witness (`0.0` force & torque residual)
-        for multi-course running-bond walls and ribbed hollow shells under `CLUTCHED_BASEPLATE` or `TABLE_FRICTION_ONLY`.
-        """
-        from topo_brick.interface.port_manifold import _get_placed_world_ports
+        O(N) top-down bearing witness for running-bond walls and ribbed shells: every part passes all the
+        weight it carries straight down through one stud patch, or through two.
 
+        On `True` the loads are a feasible point of the complete LP: each patch is loaded once, by a pure
+        compression at a known point, and that load satisfies its patch rows (`_vertical_load_utilization`).
+        `False` says nothing about the state. `out_witness` receives the loads as a witness.
+        """
         eff_ground_z = float(self.ground_plane_z_ldu if ground_plane_z_ldu is None else ground_plane_z_ldu)
         parts = state._parts
         if not parts:
             return True, 0.0
-        matched = state._matched_ports
-        comp_cap_stud = self.clutch_force_capacity_grams * self.normal_crush_ratio
+        f_comp_max = self.clutch_force_capacity_grams * self.normal_crush_ratio
+        is_table = foundation_policy == FoundationPolicy.TABLE_FRICTION_ONLY
+        no = (False, float("inf"))
 
-        f_acc: Dict[int, float] = {}
-        wx_acc: Dict[int, float] = {}
-        wy_acc: Dict[int, float] = {}
+        load: Dict[int, List[float]] = {}  # part -> [weight, weight * x, weight * y]
         z_bounds: Dict[int, Tuple[int, int]] = {}
         for iid, pl in parts.items():
+            if getattr(pl, "continuous_pose", None) is not None:
+                return no
             m_g = (
                 float(self.use_uniform_brick_weight_grams)
                 if self.use_uniform_brick_weight_grams is not None
                 else float(get_brick_primitive(pl.part_id).mass_grams)
             )
-            tv = sum(float(b.volume_ldu3) for b in pl.world_boxes)
-            cx = sum(float(b.volume_ldu3) * 0.5 * (b.xmin + b.xmax) for b in pl.world_boxes) / max(tv, 1.0)
-            cy = sum(float(b.volume_ldu3) * 0.5 * (b.ymin + b.ymax) for b in pl.world_boxes) / max(tv, 1.0)
-            f_acc[iid] = m_g
-            wx_acc[iid] = m_g * cx
-            wy_acc[iid] = m_g * cy
-            z_bounds[iid] = (
-                min(b.zmin for b in pl.world_boxes),
-                max(b.zmax for b in pl.world_boxes),
-            )
+            tv = max(sum(float(b.volume_ldu3) for b in pl.world_boxes), 1.0)
+            cx = sum(float(b.volume_ldu3) * 0.5 * (b.xmin + b.xmax) for b in pl.world_boxes) / tv
+            cy = sum(float(b.volume_ldu3) * 0.5 * (b.ymin + b.ymax) for b in pl.world_boxes) / tv
+            load[iid] = [m_g, m_g * cx, m_g * cy]
+            z_bounds[iid] = (min(b.zmin for b in pl.world_boxes), max(b.zmax for b in pl.world_boxes))
 
-        top_down = sorted(parts.keys(), key=lambda i: (-z_bounds[i][0], -z_bounds[i][1], -i))
+        net_loads: Dict[Tuple[int, int], Tuple[float, float, float, float, float, float]] = {}
         peak_u = 0.0
-        is_table = foundation_policy == FoundationPolicy.TABLE_FRICTION_ONLY
 
-        for uid in top_down:
+        def _carry(hop: Tuple[Any, ...], f: float, x: float, y: float, limit: float) -> bool:
+            nonlocal peak_u
+            u, m1, m2 = self._vertical_load_utilization(hop, f, x, y)
+            if u > limit:
+                return False
+            peak_u = max(peak_u, u)
+            net_loads[hop[1]] = _vertical_net_load(f, m1, m2, hop[-2])
+            acc = load[hop[0]]
+            acc[0] += f
+            acc[1] += f * x
+            acc[2] += f * y
+            return True
+
+        for uid in sorted(parts, key=lambda i: (-z_bounds[i][0], -z_bounds[i][1], -i)):
             pl_u = parts[uid]
-            ft = f_acc[uid]
-            qx = wx_acc[uid] / max(ft, 1e-12)
-            qy = wy_acc[uid] / max(ft, 1e-12)
+            ft = load[uid][0]
+            qx = load[uid][1] / max(ft, 1e-12)
+            qy = load[uid][2] / max(ft, 1e-12)
             if pl_u.is_grounded:
-                if is_table:
-                    if not any(
-                        abs(float(b.zmin) - eff_ground_z) <= 0.25
-                        and (b.xmin + 0.5) <= qx <= (b.xmax - 0.5)
-                        and (b.ymin + 0.5) <= qy <= (b.ymax - 0.5)
-                        for b in pl_u.world_boxes
-                    ):
-                        return False, float("inf")
-                else:
-                    ux0 = min(b.xmin for b in pl_u.world_boxes)
-                    ux1 = max(b.xmax for b in pl_u.world_boxes)
-                    uy0 = min(b.ymin for b in pl_u.world_boxes)
-                    uy1 = max(b.ymax for b in pl_u.world_boxes)
+                ux0 = float(min(b.xmin for b in pl_u.world_boxes))
+                ux1 = float(max(b.xmax for b in pl_u.world_boxes))
+                uy0 = float(min(b.ymin for b in pl_u.world_boxes))
+                uy1 = float(max(b.ymax for b in pl_u.world_boxes))
+                if not is_table:
                     if not ((ux0 - 4.0) <= qx <= (ux1 + 4.0) and (uy0 - 4.0) <= qy <= (uy1 + 4.0)):
-                        return False, float("inf")
+                        return no
+                    continue
+                if abs(float(z_bounds[uid][0]) - eff_ground_z) > 0.25 or not any(
+                    abs(float(b.zmin) - eff_ground_z) <= 0.25
+                    and (b.xmin + 0.5) <= qx <= (b.xmax - 0.5)
+                    and (b.ymin + 0.5) <= qy <= (b.ymax - 0.5)
+                    for b in pl_u.world_boxes
+                ):
+                    return no
+                a_x = (qx - ux0) / (ux1 - ux0)
+                a_y = (qy - uy0) / (uy1 - uy0)
+                for c_k, share in enumerate(
+                    ((1.0 - a_x) * (1.0 - a_y), a_x * (1.0 - a_y), (1.0 - a_x) * a_y, a_x * a_y)
+                ):
+                    if share * ft > 0.90 * f_comp_max:
+                        return no
+                    peak_u = max(peak_u, share * ft / f_comp_max)
+                    net_loads[(-1 - c_k, uid)] = (0.0, 0.0, share * ft, 0.0, 0.0, 0.0)
                 continue
 
-            uz0 = z_bounds[uid][0]
-            by_low: Dict[int, List[Tuple[float, float]]] = {}
-            for pid_loc, wf, _, ctype_c in _get_placed_world_ports(pl_u.part_id, pl_u.pose):
-                if ctype_c not in (ConnectorType.STANDARD_STUD, ConnectorType.HOLLOW_STUD) or abs(wf.z_axis[2]) != 1:
-                    continue
-                other = matched.get((uid, pid_loc))
-                if other is None:
-                    continue
-                lid = other[0]
-                if z_bounds[lid][1] <= uz0:
-                    by_low.setdefault(lid, []).append((float(wf.pos[0]), float(wf.pos[1])))
-
-            cands_l = list(by_low.items())
-            if not cands_l:
-                return False, float("inf")
-
-            m_cap_1 = self.clutch_force_capacity_grams * self.moment_arm_capacity_ldu
-            ok_1 = False
-            for lid, pts in cands_l:
-                k_l = float(len(pts))
-                rx_l = sum(p[0] for p in pts) / k_l
-                ry_l = sum(p[1] for p in pts) / k_l
-                px0, px1 = min(p[0] for p in pts) - 7.5, max(p[0] for p in pts) + 7.5
-                py0, py1 = min(p[1] for p in pts) - 7.5, max(p[1] for p in pts) + 7.5
-                uc = ft / max(1e-9, k_l * comp_cap_stud)
-                if px0 <= qx <= px1 and py0 <= qy <= py1 and uc <= 0.90:
-                    u_eff = uc
-                elif k_l == 1.0:
-                    u_eff = uc + (abs(qx - rx_l) + abs(qy - ry_l)) * ft / max(1e-9, m_cap_1)
-                else:
-                    hbx = max(8.0, 0.5 * (max(p[0] for p in pts) - min(p[0] for p in pts)))
-                    hby = max(8.0, 0.5 * (max(p[1] for p in pts) - min(p[1] for p in pts)))
-                    u_eff = max(
-                        uc,
-                        max(0.0, (abs(qy - ry_l) - hby) * ft) / max(1e-9, k_l * m_cap_1),
-                        max(0.0, (abs(qx - rx_l) - hbx) * ft) / max(1e-9, k_l * m_cap_1),
-                    )
-                if u_eff <= 0.85:
-                    f_acc[lid] += ft
-                    wx_acc[lid] += ft * qx
-                    wy_acc[lid] += ft * qy
-                    peak_u = max(peak_u, u_eff)
-                    ok_1 = True
-                    break
-            if ok_1:
+            hops = [h for h in self._vertical_stud_hops(state, uid) if not h[-1]]
+            if any(_carry(h, ft, qx, qy, 0.85) for h in hops):
                 continue
-
-            ok_2 = False
-            n_cl = len(cands_l)
-            for ia in range(n_cl):
-                la, pa_pts = cands_l[ia]
-                ax = sum(p[0] for p in pa_pts) / float(len(pa_pts))
-                ay = sum(p[1] for p in pa_pts) / float(len(pa_pts))
-                for ib in range(ia + 1, n_cl):
-                    lb, pb_pts = cands_l[ib]
-                    bx = sum(p[0] for p in pb_pts) / float(len(pb_pts))
-                    by = sum(p[1] for p in pb_pts) / float(len(pb_pts))
+            done = False
+            for ia, ha in enumerate(hops):
+                ax, ay = ha[3], ha[4]
+                for hb in hops[ia + 1 :]:
+                    bx, by = hb[3], hb[4]
                     abx, aby = bx - ax, by - ay
                     denom = abx * abx + aby * aby
                     if denom < 1e-6:
@@ -2318,25 +2507,30 @@ class SparseStaticEquilibriumValidator:
                     t_s = max(0.0, min(1.0, ((qx - ax) * abx + (qy - ay) * aby) / denom))
                     rx_r = qx - (ax + t_s * abx)
                     ry_r = qy - (ay + t_s * aby)
-                    if abs(rx_r) <= 7.5 and abs(ry_r) <= 7.5:
-                        fa = (1.0 - t_s) * ft
-                        fb = t_s * ft
-                        ua = fa / max(1e-9, float(len(pa_pts)) * comp_cap_stud)
-                        ub = fb / max(1e-9, float(len(pb_pts)) * comp_cap_stud)
-                        if max(ua, ub) <= 0.90:
-                            f_acc[la] += fa
-                            wx_acc[la] += fa * (ax + rx_r)
-                            wy_acc[la] += fa * (ay + ry_r)
-                            f_acc[lb] += fb
-                            wx_acc[lb] += fb * (bx + rx_r)
-                            wy_acc[lb] += fb * (by + ry_r)
-                            peak_u = max(peak_u, ua, ub)
-                            ok_2 = True
-                            break
-                if ok_2:
+                    fa, fb = (1.0 - t_s) * ft, t_s * ft
+                    pa, pb = (ax + rx_r, ay + ry_r), (bx + rx_r, by + ry_r)
+                    if (
+                        self._vertical_load_utilization(ha, fa, *pa)[0] <= 0.90
+                        and self._vertical_load_utilization(hb, fb, *pb)[0] <= 0.90
+                    ):
+                        done = _carry(ha, fa, *pa, 0.90) and _carry(hb, fb, *pb, 0.90)
+                        break
+                if done:
                     break
-            if not ok_2:
-                return False, float("inf")
+            if not done:
+                return no
 
         self.witness_reuse_hits += 1
+        if out_witness is not None:
+            out_witness.append(
+                PrimalEquilibriumWitness(
+                    max_eq_residual_g=0.0,
+                    max_ub_violation=0.0,
+                    eta_value=peak_u,
+                    num_variables=0,
+                    num_equality_rows=6 * len(parts),
+                    num_inequality_rows=0,
+                    patch_net_loads=net_loads,
+                )
+            )
         return True, peak_u

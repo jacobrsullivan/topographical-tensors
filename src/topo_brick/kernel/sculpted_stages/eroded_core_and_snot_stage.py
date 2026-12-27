@@ -23,6 +23,7 @@ from topo_brick.interface.catalog_retrieval_index import (
     SCULPTURAL_TAXONOMY_CLASSES,
 )
 from topo_brick.interface.ldu_frames import C4_Z_ROT_IDS, LDUBox, LDUFrame
+from topo_brick.kernel.part_variety import RepetitionPreference
 from topo_brick.kernel.sculpted_primitives import (
     _box_hits_forbidden,
     _fast_upward_stud_templates,
@@ -65,6 +66,7 @@ class ErodedCorePlanningStage:
         view_priority: Optional[Any],
         deadline_monotonic_s: Optional[float],
         _forced_plan: Optional[Any],
+        repetition: Optional[RepetitionPreference] = None,
     ) -> Optional[ErodedCorePlan]:
         nx_s = prep.nx_s
         ny_s = prep.ny_s
@@ -844,10 +846,15 @@ class ErodedCorePlanningStage:
                                     used_inv_already = any(
                                         it_iv[0] == pid_ia for v_iv in planned_inv_by_z.values() for it_iv in v_iv
                                     )
+                                    variety_ia = 3.8 if not used_inv_already else 0.0
+                                    if repetition is not None:
+                                        variety_ia = repetition.score(
+                                            int(used_inv_already), 3.8, 0.0, 1, repetition.is_visible(wbs_ia)
+                                        )
                                     sc_ia = (
                                         float(ia_net - co_net)
                                         + (2.5 if is_arch_mold else 0.8)
-                                        + (3.8 if not used_inv_already else 0.0)
+                                        + variety_ia
                                         + 0.85 * float(rx1_i - rx0_i) * float(ry1_i - ry0_i)
                                     )
                                     if view_weight_grid_6 is not None:
@@ -1784,6 +1791,7 @@ class ErodedCorePlanningStage:
             planned_by_z=planned_by_z,
             _early_deadline_hit=_early_deadline_hit,
             _support_mask_at_layer=_support_mask_at_layer,
+            repetition=repetition,
         )
         # Commit planned core bottom-up while maintaining live `occ6_live`, incremental 6-DoF witness,
         # monotone insertion corridors, and `2 LDU` CSG sets!

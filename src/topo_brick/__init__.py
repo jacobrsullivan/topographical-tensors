@@ -28,7 +28,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, List, Tuple
 
-__version__: str = "5.4.1"
+__version__: str = "5.5.0"
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "STUD_PITCH_LDU": ("topo_brick.interface.ldu_frames", "STUD_PITCH_LDU"),

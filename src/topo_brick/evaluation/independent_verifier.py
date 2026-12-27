@@ -20,7 +20,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import hmac
 import json
@@ -31,13 +31,14 @@ from pathlib import Path
 import stat
 import sys
 import time
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import numpy as np
 from scipy.optimize import linprog
 from scipy.sparse import csc_matrix
 
 from topo_brick.interface.brick_catalog import (
     EXTENDED_BRICK_CATALOG,
+    LEGACY_PART_PRIMITIVES,
     ConnectorType,
     PortPolarity,
     are_connectors_compatible,
@@ -45,6 +46,13 @@ from topo_brick.interface.brick_catalog import (
     is_known_part_id,
 )
 from topo_brick.interface.ldu_frames import LDUBox, LDUFrame, rot_id_to_matrix
+from topo_brick.interface.part_data_corrections import (
+    CORRECTED_PART_DATA_SCHEMA,
+    CORRECTED_PART_IDS,
+    LEGACY_PART_DATA_ACTIVE,
+    LEGACY_PART_DATA_SCHEMAS,
+    legacy_part_data,
+)
 from topo_brick.interface.port_manifold import AssemblyState, get_admissible_socket_pocket_ldu
 from topo_brick.interface.release_provenance import (
     CatalogProvenanceError,
@@ -65,7 +73,8 @@ from topo_brick.interface.se3_kinematics import (
 
 
 CERTIFICATE_SCHEMA_VERSION: str = "1.1.1"
-SUPPORTED_CERTIFICATE_SCHEMAS: Tuple[str, ...] = ("1.0.0", "1.1.0", "1.1.1")
+# Assemblies without a corrected part (`part_data_corrections`) keep schema `1.1.1` and its digest
+SUPPORTED_CERTIFICATE_SCHEMAS: Tuple[str, ...] = ("1.0.0", "1.1.0", "1.1.1", CORRECTED_PART_DATA_SCHEMA)
 _VALID_ASSEMBLY_MODES: Tuple[str, ...] = ("cubic_ldu", "continuous_se3")
 _VALID_FOUNDATION_POLICIES: Tuple[str, ...] = (
     "clutched_baseplate",
@@ -74,7 +83,7 @@ _VALID_FOUNDATION_POLICIES: Tuple[str, ...] = (
 )
 
 
-_BASE_EXTENDED_CATALOG_SHA256: Optional[str] = None
+_BASE_EXTENDED_CATALOG_SHA256: Dict[bool, str] = {}  # keyed by "uses the legacy part data"
 _FILE_SHA_CACHE: Dict[Path, Tuple[Tuple[int, int], str]] = {}
 
 
@@ -106,7 +115,8 @@ def compute_catalog_sha256(
 ) -> str:
     """
     Compute a deterministic SHA-256 digest over raw on-disk archive bytes and in-memory primitives (`F7`, `S8`):
-      - `EXTENDED_BRICK_CATALOG` (`213` curated + `TIER_A` primitives),
+      - `EXTENDED_BRICK_CATALOG` (`213` curated + `TIER_A` primitives; schemas up to `1.1.1` hash the
+        uncorrected records of `LEGACY_PART_PRIMITIVES` instead of the corrected ones),
       - `COMPILED_LDRAW_CATALOG.archive_sha256` (`compiled_ldraw_catalog.json.gz` raw bytes),
       - `COMPILED_LDRAW_CATALOG.coacd_sha256` (`compiled_coacd_hulls.npz` raw bytes, schema `>= 1.1.0`),
       - `compiled_mold_retrieval_index.npz` raw bytes,
@@ -115,11 +125,14 @@ def compute_catalog_sha256(
     When `recompute_from_disk=True`, bypasses `(mtime_ns, st_size)` caches and enforces complete
     manifest provenance (`S8`).
     """
-    global _BASE_EXTENDED_CATALOG_SHA256
-    if _BASE_EXTENDED_CATALOG_SHA256 is None:
+    legacy = schema_version in LEGACY_PART_DATA_SCHEMAS
+    base_sha = _BASE_EXTENDED_CATALOG_SHA256.get(legacy)
+    if base_sha is None:
         h = hashlib.sha256()
         for pid in sorted(EXTENDED_BRICK_CATALOG.keys()):
             prim = EXTENDED_BRICK_CATALOG[pid]
+            if legacy:
+                prim = LEGACY_PART_PRIMITIVES.get(pid, prim)
             entry = {
                 "part_id": prim.part_id,
                 "mass_grams": round(float(prim.mass_grams), 6),
@@ -150,7 +163,7 @@ def compute_catalog_sha256(
                 ],
             }
             h.update(json.dumps(entry, sort_keys=True).encode("utf-8"))
-        _BASE_EXTENDED_CATALOG_SHA256 = h.hexdigest()
+        base_sha = _BASE_EXTENDED_CATALOG_SHA256[legacy] = h.hexdigest()
 
     from topo_brick.interface.ldraw_shadow_catalog_compiler import COMPILED_LDRAW_CATALOG
 
@@ -188,7 +201,7 @@ def compute_catalog_sha256(
         if schema_version == "1.0.0":
             comb_v10 = hashlib.sha256()
             comb_v10.update(
-                f"{_BASE_EXTENDED_CATALOG_SHA256}:{cat_gz_sha}:{ret_sha}".encode("utf-8")
+                f"{base_sha}:{cat_gz_sha}:{ret_sha}".encode("utf-8")
             )
             return comb_v10.hexdigest()
         lm_sha = read_fn(iface_dir / "compiled_landmark_detail_index.json.gz", "no_lm_idx")
@@ -200,12 +213,12 @@ def compute_catalog_sha256(
         comb = hashlib.sha256()
         comb.update(
             (
-                f"{_BASE_EXTENDED_CATALOG_SHA256}:{cat_gz_sha}:"
+                f"{base_sha}:{cat_gz_sha}:"
                 f"{coacd_sha}:{ret_sha}:{lm_sha}:{rb_sha}"
             ).encode("utf-8")
         )
         return comb.hexdigest()
-    return _BASE_EXTENDED_CATALOG_SHA256
+    return base_sha
 
 
 def compute_target_sha256(target_field: Any) -> str:
@@ -330,6 +343,18 @@ class VersionedCertificateArtifact:
         return cls.from_json_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
+def _corrected_parts_in(
+    placed_parts: Iterable[Mapping[str, Any]], operations: Iterable[Mapping[str, Any]]
+) -> Tuple[str, ...]:
+    """Corrected part ids used anywhere: final parts, temporary supports and subassembly traces."""
+    entries = list(placed_parts)
+    for op in operations:
+        entries.append(op)
+        entries.extend(op.get("subtrace") or ())
+    ids = {str(e.get("part_id", "")).strip().lower() for e in entries}
+    return tuple(sorted(ids & CORRECTED_PART_IDS))
+
+
 def _serialize_atomic_step(
     st: Any,
     parts_map: Optional[Dict[int, Dict[str, Any]]] = None,
@@ -383,13 +408,12 @@ def export_certificate_artifact(
     foundation_policy: Optional[str] = None,
     ground_plane_z_ldu: Optional[float] = None,
 ) -> VersionedCertificateArtifact:
-    """Export a self-contained `VersionedCertificateArtifact` (`v1.1.1`) for independent planner-free replay."""
+    """Export a self-contained `VersionedCertificateArtifact` (`v1.1.1`, or `v1.2.0` with a corrected part) for replay."""
     eff_gz = float(
         ground_plane_z_ldu
         if ground_plane_z_ldu is not None
         else getattr(certificates, "ground_plane_z_ldu", 0.0)
     )
-    cat_sha = compute_catalog_sha256()
     tgt_sha = compute_target_sha256(target_field)
     is_cubic = isinstance(assembly, AssemblyState)
     mode = "cubic_ldu" if is_cubic else "continuous_se3"
@@ -511,9 +535,15 @@ def export_certificate_artifact(
             else certificates.foundation_policy
         )
     )
+    # The schema tells the verifier which part records to replay with, so it follows the records used here
+    schema = (
+        CORRECTED_PART_DATA_SCHEMA
+        if not LEGACY_PART_DATA_ACTIVE.get() and _corrected_parts_in(placed_list, ops_list)
+        else CERTIFICATE_SCHEMA_VERSION
+    )
     return VersionedCertificateArtifact(
-        schema_version=CERTIFICATE_SCHEMA_VERSION,
-        catalog_sha256=cat_sha,
+        schema_version=schema,
+        catalog_sha256=compute_catalog_sha256(schema),
         target_sha256=tgt_sha,
         assembly_mode=mode,
         foundation_policy=eff_fp_str,
@@ -555,7 +585,7 @@ def export_certificate_artifact(
 
 
 _PACK_BIAS: int = 524288
-_CUBIC_LOCAL_VOXEL_CACHE: Dict[Tuple[str, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+_CUBIC_LOCAL_VOXEL_CACHE: Dict[Tuple[str, int, bool], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 def _rasterize_local_box_coords_2ldu(
@@ -743,7 +773,7 @@ def check_fine_csg_voxel_collision_2ldu(
         )
         if is_cubic_even:
             rid = int(entry["rot_id"])
-            ck = (pid, rid)
+            ck = (pid, rid, LEGACY_PART_DATA_ACTIVE.get())
             if ck not in _CUBIC_LOCAL_VOXEL_CACHE:
                 r_m = np.asarray(rot_id_to_matrix(rid), dtype=np.float64)
                 _CUBIC_LOCAL_VOXEL_CACHE[ck] = _compute_part_csg_coords_2ldu(
@@ -952,190 +982,199 @@ def audit_geometry_collider_vs_csg(
 # Independent 6-DoF Static Equilibrium LP Replay (Zero Kernel Imports)
 # ---------------------------------------------------------------------------
 
+# (u, v, r, n, t1, t2, tension cap, shear cap, bearing half-span u, bearing half-span v, torsion cap)
+_PatchRow = Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float]
+_PortContact = Tuple[Tuple[float, float, float], Tuple[int, int, int], ConnectorType, ConnectorType]
 
-def _independent_cubic_equilibrium_lp(
-    parts_dict: Dict[int, Dict[str, Any]],
-    foundation_policy: str,
-    joint_assumptions: Dict[str, float],
-    gravity_unit: Tuple[float, float, float] = (0.0, 0.0, -1.0),
-    ground_plane_z_ldu: float = 0.0,
+
+
+def _independent_contact_normal(
+    i_a: int,
+    ct_a: ConnectorType,
+    pol_a: PortPolarity,
+    z_a: Tuple[int, int, int],
+    i_b: int,
+    ct_b: ConnectorType,
+    pol_b: PortPolarity,
+    z_b: Tuple[int, int, int],
+    directed_ports: bool = False,
+) -> Optional[Tuple[int, int, int]]:
+    """
+    Normal from the lower to the higher instance id when two co-located ports mate, else `None`.
+
+    With `directed_ports` the two port axes must be equal for every connector type, as in the port matching
+    of the kernel; without it, connectors other than studs may also face each other.
+    """
+    is_stud_pair = ct_a in (
+        ConnectorType.STANDARD_STUD,
+        ConnectorType.HOLLOW_STUD,
+    ) or ct_b in (
+        ConnectorType.STANDARD_STUD,
+        ConnectorType.HOLLOW_STUD,
+    )
+    neg_zb = (-z_b[0], -z_b[1], -z_b[2])
+    if z_a != z_b and (is_stud_pair or directed_ports or z_a != neg_zb):
+        return None
+    if not are_connectors_compatible(ct_a, pol_a, ct_b, pol_b):
+        return None
+    pol_u, z_u = (pol_a, z_a) if i_a < i_b else (pol_b, z_b)
+    return z_u if pol_u == PortPolarity.STUD else (-z_u[0], -z_u[1], -z_u[2])
+
+
+def _independent_ground_patch(
+    gid: int, bxs: Sequence[LDUBox], is_table: bool, clutch_f: float, m_arm: float
+) -> _PatchRow:
+    """Foundation patch under one grounded part (unilateral when `is_table`)."""
+    z_g = float(min(b.zmin for b in bxs))
+    xs = [float(b.xmin) for b in bxs] + [float(b.xmax) for b in bxs]
+    ys = [float(b.ymin) for b in bxs] + [float(b.ymax) for b in bxs]
+    cx_g = 0.5 * (min(xs) + max(xs))
+    cy_g = 0.5 * (min(ys) + max(ys))
+    nx_s = max(1, int(round((max(xs) - min(xs)) / 20.0)))
+    ny_s = max(1, int(round((max(ys) - min(ys)) / 20.0)))
+    k_s = float(nx_s * ny_s)
+    f_t_g = 0.0 if is_table else k_s * clutch_f
+    sh_g = 0.0 if is_table else k_s * clutch_f
+    hb_u_g = 0.5 * (max(xs) - min(xs))
+    hb_v_g = 0.5 * (max(ys) - min(ys))
+    return (
+        -1,
+        gid,
+        np.array([cx_g, cy_g, z_g], dtype=np.float64),
+        np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([1.0, 0.0, 0.0], dtype=np.float64),
+        np.array([0.0, 1.0, 0.0], dtype=np.float64),
+        f_t_g,
+        sh_g,
+        hb_u_g,
+        hb_v_g,
+        0.0 if is_table else k_s * clutch_f * m_arm,
+    )
+
+
+def _independent_pair_patch(
+    u: int,
+    v: int,
+    clist: Sequence[_PortContact],
+    boxes_u: Sequence[LDUBox],
+    boxes_v: Sequence[LDUBox],
+    clutch_f: float,
+    m_arm: float,
+) -> _PatchRow:
+    """Contact patch joining parts `u < v` across every mated port in `clist`."""
+    pts = np.array([c[0] for c in clist], dtype=np.float64)
+    p_cent = np.mean(pts, axis=0)
+    n_vec = np.array(clist[0][1], dtype=np.float64)
+    n_vec = n_vec / max(float(np.linalg.norm(n_vec)), 1e-12)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n_vec[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    t1 = np.cross(n_vec, ref)
+    t1 = t1 / max(float(np.linalg.norm(t1)), 1e-12)
+    t2 = np.cross(n_vec, t1)
+    k_p = float(len(clist))
+
+    # Overlap-clamped bearing spans
+    u_vals_a = [
+        float(np.dot(np.array([x, y, z]) - p_cent, t1))
+        for b in boxes_u
+        for x in (b.xmin, b.xmax)
+        for y in (b.ymin, b.ymax)
+        for z in (b.zmin, b.zmax)
+    ]
+    u_vals_b = [
+        float(np.dot(np.array([x, y, z]) - p_cent, t1))
+        for b in boxes_v
+        for x in (b.xmin, b.xmax)
+        for y in (b.ymin, b.ymax)
+        for z in (b.zmin, b.zmax)
+    ]
+    v_vals_a = [
+        float(np.dot(np.array([x, y, z]) - p_cent, t2))
+        for b in boxes_u
+        for x in (b.xmin, b.xmax)
+        for y in (b.ymin, b.ymax)
+        for z in (b.zmin, b.zmax)
+    ]
+    v_vals_b = [
+        float(np.dot(np.array([x, y, z]) - p_cent, t2))
+        for b in boxes_v
+        for x in (b.xmin, b.xmax)
+        for y in (b.ymin, b.ymax)
+        for z in (b.zmin, b.zmax)
+    ]
+    ou0, ou1 = max(min(u_vals_a), min(u_vals_b)), min(max(u_vals_a), max(u_vals_b))
+    ov0, ov1 = max(min(v_vals_a), min(v_vals_b)), min(max(v_vals_a), max(v_vals_b))
+    hb_u = max(min(abs(ou0), abs(ou1)) if ou0 < 0.0 < ou1 else 0.0, m_arm)
+    hb_v = max(min(abs(ov0), abs(ov1)) if ov0 < 0.0 < ov1 else 0.0, m_arm)
+    return (
+        u,
+        v,
+        p_cent,
+        n_vec,
+        t1,
+        t2,
+        k_p * clutch_f,
+        k_p * clutch_f,
+        hb_u,
+        hb_v,
+        k_p * clutch_f * m_arm,
+    )
+
+
+# Simplex can cycle on a small region LP. Regions of real models need far fewer iterations than this.
+_REGION_SIMPLEX_MAXITER = 20_000
+
+
+def _linprog_within_budget(c_obj: np.ndarray, deadline_monotonic_s: Optional[float], **kwargs: Any) -> Any:
+    """`linprog` with the remaining time as its limit. Running out of time raises: it is not a verdict."""
+    if deadline_monotonic_s is None:
+        return linprog(c_obj, **kwargs)
+    remaining = deadline_monotonic_s - time.monotonic()
+    if remaining > 0.0:
+        kwargs["options"] = {**kwargs.get("options", {}), "time_limit": remaining}
+        res = linprog(c_obj, **kwargs)
+        # Status 1 is a limit: the time, unless the caller also gave a number of iterations. Interior point
+        # that is stopped very early reports an unknown status instead, so the clock decides as well.
+        late = res.status != 0 and time.monotonic() >= deadline_monotonic_s
+        if not late and (res.status != 1 or "maxiter" in kwargs["options"]):
+            return res
+    raise VerifierBudgetExceededError("wall_time_budget_exceeded:equilibrium_lp")
+
+
+def _unit_direction(vector: Sequence[float]) -> Optional[Tuple[float, float, float]]:
+    """`vector` with length 1, or None if it has no usable direction (too short, too long or not a number)."""
+    if len(vector) != 3:
+        return None
+    x, y, z = (float(c) for c in vector)
+    length = math.sqrt(x * x + y * y + z * z)
+    if not (1e-6 <= length < math.inf):
+        return None
+    return x / length, y / length, z / length
+
+
+def _solve_independent_patch_lp(
+    patches: Sequence[_PatchRow],
+    non_ground: Sequence[int],
+    parts_dict: Mapping[int, Dict[str, Any]],
+    world_boxes: Mapping[int, Tuple[LDUBox, ...]],
+    gravity_unit: Tuple[float, float, float],
+    m_arm: float,
+    mu: float,
+    applied_wrench: Optional[Mapping[int, np.ndarray]] = None,
+    solution_sink: Optional[Dict[Tuple[int, int], np.ndarray]] = None,
+    deadline_monotonic_s: Optional[float] = None,
 ) -> Tuple[bool, float, float, float]:
     """
-    Solve an independent 6-DoF rigid-body static equilibrium LP via `scipy.optimize.linprog`
-    directly from `parts_dict` (`instance_id -> {part_id, rot_id, pos, is_grounded}`) and
-    explicitly check primal equality and inequality residuals!
-    Returns `(is_stable, eta_opt, max_eq_residual_g, max_ub_violation)`.
+    Minimise the global utilization `eta` over `patches` subject to the six Newton-Euler rows of
+    every part in `non_ground`, and re-check the primal residuals of the returned point.
+
+    `applied_wrench[iid]` is an extra (force, moment about the CoM) already acting on `iid`; it moves
+    to the right-hand side. On success `solution_sink` receives the seven variables of each patch.
+
+    A problem with `applied_wrench` is one region of a larger LP. If interior point finds no solution, or
+    simplex needs too many iterations, the region has failed and the caller tries a larger one. A complete LP
+    that interior point calls infeasible is confirmed by simplex, which can need minutes. Past the deadline
+    the solve raises `VerifierBudgetExceededError`.
     """
-    if not parts_dict:
-        return True, 0.0, 0.0, 0.0
-
-    clutch_f = float(joint_assumptions.get("clutch_force_capacity_grams", 99.9))
-    m_arm = float(joint_assumptions.get("moment_arm_capacity_ldu", 8.0))
-    mu = float(joint_assumptions.get("friction_coeff", 0.50))
-
-    # Build world port table to discover mated patches independently
-    ports_by_pos: Dict[Tuple[int, int, int], List[Tuple[int, int, ConnectorType, PortPolarity, Tuple[int, int, int]]]] = {}
-    world_boxes: Dict[int, Tuple[LDUBox, ...]] = {}
-    for iid, entry in parts_dict.items():
-        prim = get_brick_primitive(str(entry["part_id"]))
-        pose = LDUFrame(int(entry["rot_id"]), tuple(int(c) for c in entry["pos"]))
-        world_boxes[iid] = tuple(b.transform(pose) for b in prim.hull_boxes)
-        for p in prim.ports:
-            wf = pose.compose(p.local_frame)
-            ports_by_pos.setdefault(wf.pos, []).append(
-                (iid, p.port_id, p.connector_type, p.polarity, wf.z_axis)
-            )
-
-    # Connectivity from ground via BFS
-    adj: Dict[int, Set[int]] = {iid: set() for iid in parts_dict}
-    pair_contacts: Dict[Tuple[int, int], List[Tuple[Tuple[float, float, float], Tuple[int, int, int], ConnectorType, ConnectorType]]] = {}
-    for pos, plist in ports_by_pos.items():
-        for ia in range(len(plist)):
-            i_a, _, ct_a, pol_a, z_a = plist[ia]
-            for ib in range(ia + 1, len(plist)):
-                i_b, _, ct_b, pol_b, z_b = plist[ib]
-                if i_a == i_b:
-                    continue
-                is_stud_pair = ct_a in (
-                    ConnectorType.STANDARD_STUD,
-                    ConnectorType.HOLLOW_STUD,
-                ) or ct_b in (
-                    ConnectorType.STANDARD_STUD,
-                    ConnectorType.HOLLOW_STUD,
-                )
-                neg_zb = (-z_b[0], -z_b[1], -z_b[2])
-                if z_a != z_b and (is_stud_pair or z_a != neg_zb):
-                    continue
-                if not are_connectors_compatible(ct_a, pol_a, ct_b, pol_b):
-                    continue
-                adj[i_a].add(i_b)
-                adj[i_b].add(i_a)
-                u, v = (i_a, i_b) if i_a < i_b else (i_b, i_a)
-                pol_u = pol_a if i_a == u else pol_b
-                z_u = z_a if i_a == u else z_b
-                n_uv = z_u if pol_u == PortPolarity.STUD else (-z_u[0], -z_u[1], -z_u[2])
-                pair_contacts.setdefault((u, v), []).append(
-                    ((float(pos[0]), float(pos[1]), float(pos[2])), n_uv, ct_a, ct_b)
-                )
-
-    grounded_ids = [iid for iid, e in parts_dict.items() if bool(e["is_grounded"])]
-    if not grounded_ids:
-        return False, float("inf"), float("inf"), float("inf")
-    vis = set(grounded_ids)
-    q = list(grounded_ids)
-    while q:
-        cur = q.pop(0)
-        for nb in adj[cur]:
-            if nb not in vis:
-                vis.add(nb)
-                q.append(nb)
-    if len(vis) < len(parts_dict):
-        return False, float("inf"), float("inf"), float("inf")
-
-    non_ground = sorted(
-        iid
-        for iid, e in parts_dict.items()
-        if not (foundation_policy == "fixed_anchor" and bool(e["is_grounded"]))
-    )
-    if not non_ground:
-        return True, 0.0, 0.0, 0.0
-
-    # Add ground patches for grounded parts when foundation != fixed_anchor
-    patches: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float]] = []
-    if foundation_policy != "fixed_anchor":
-        is_table = foundation_policy == "table_friction_only"
-        for gid in grounded_ids:
-            bxs = world_boxes[gid]
-            z_g = float(min(b.zmin for b in bxs))
-            if is_table and abs(z_g - float(ground_plane_z_ldu)) > 0.25:
-                return False, float("inf"), float("inf"), float("inf")
-            xs = [float(b.xmin) for b in bxs] + [float(b.xmax) for b in bxs]
-            ys = [float(b.ymin) for b in bxs] + [float(b.ymax) for b in bxs]
-            cx_g = 0.5 * (min(xs) + max(xs))
-            cy_g = 0.5 * (min(ys) + max(ys))
-            nx_s = max(1, int(round((max(xs) - min(xs)) / 20.0)))
-            ny_s = max(1, int(round((max(ys) - min(ys)) / 20.0)))
-            k_s = float(nx_s * ny_s)
-            f_t_g = 0.0 if is_table else k_s * clutch_f
-            sh_g = 0.0 if is_table else k_s * clutch_f
-            hb_u_g = 0.5 * (max(xs) - min(xs))
-            hb_v_g = 0.5 * (max(ys) - min(ys))
-            patches.append(
-                (
-                    -1,
-                    gid,
-                    np.array([cx_g, cy_g, z_g], dtype=np.float64),
-                    np.array([0.0, 0.0, 1.0], dtype=np.float64),
-                    np.array([1.0, 0.0, 0.0], dtype=np.float64),
-                    np.array([0.0, 1.0, 0.0], dtype=np.float64),
-                    f_t_g,
-                    sh_g,
-                    hb_u_g,
-                    hb_v_g,
-                    0.0 if is_table else k_s * clutch_f * m_arm,
-                )
-            )
-
-    for (u, v), clist in sorted(pair_contacts.items()):
-        pts = np.array([c[0] for c in clist], dtype=np.float64)
-        p_cent = np.mean(pts, axis=0)
-        n_vec = np.array(clist[0][1], dtype=np.float64)
-        n_vec = n_vec / max(float(np.linalg.norm(n_vec)), 1e-12)
-        ref = np.array([1.0, 0.0, 0.0]) if abs(n_vec[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-        t1 = np.cross(n_vec, ref)
-        t1 = t1 / max(float(np.linalg.norm(t1)), 1e-12)
-        t2 = np.cross(n_vec, t1)
-        k_p = float(len(clist))
-
-        # Overlap-clamped bearing spans
-        u_vals_a = [
-            float(np.dot(np.array([x, y, z]) - p_cent, t1))
-            for b in world_boxes[u]
-            for x in (b.xmin, b.xmax)
-            for y in (b.ymin, b.ymax)
-            for z in (b.zmin, b.zmax)
-        ]
-        u_vals_b = [
-            float(np.dot(np.array([x, y, z]) - p_cent, t1))
-            for b in world_boxes[v]
-            for x in (b.xmin, b.xmax)
-            for y in (b.ymin, b.ymax)
-            for z in (b.zmin, b.zmax)
-        ]
-        v_vals_a = [
-            float(np.dot(np.array([x, y, z]) - p_cent, t2))
-            for b in world_boxes[u]
-            for x in (b.xmin, b.xmax)
-            for y in (b.ymin, b.ymax)
-            for z in (b.zmin, b.zmax)
-        ]
-        v_vals_b = [
-            float(np.dot(np.array([x, y, z]) - p_cent, t2))
-            for b in world_boxes[v]
-            for x in (b.xmin, b.xmax)
-            for y in (b.ymin, b.ymax)
-            for z in (b.zmin, b.zmax)
-        ]
-        ou0, ou1 = max(min(u_vals_a), min(u_vals_b)), min(max(u_vals_a), max(u_vals_b))
-        ov0, ov1 = max(min(v_vals_a), min(v_vals_b)), min(max(v_vals_a), max(v_vals_b))
-        hb_u = max(min(abs(ou0), abs(ou1)) if ou0 < 0.0 < ou1 else 0.0, m_arm)
-        hb_v = max(min(abs(ov0), abs(ov1)) if ov0 < 0.0 < ov1 else 0.0, m_arm)
-        patches.append(
-            (
-                u,
-                v,
-                p_cent,
-                n_vec,
-                t1,
-                t2,
-                k_p * clutch_f,
-                k_p * clutch_f,
-                hb_u,
-                hb_v,
-                k_p * clutch_f * m_arm,
-            )
-        )
-
     if not patches:
         return False, float("inf"), float("inf"), float("inf")
 
@@ -1144,6 +1183,11 @@ def _independent_cubic_equilibrium_lp(
     eta_col = 7 * n_p
     n_vars = eta_col + 1
     row_map = {iid: 6 * idx for idx, iid in enumerate(non_ground)}
+
+    def _store(x_ok: np.ndarray) -> None:
+        for p_k, row_k in enumerate(patches):
+            solution_sink[(row_k[0], row_k[1])] = x_ok[7 * p_k : 7 * p_k + 7].copy()
+
     n_eq = 6 * len(non_ground)
     eq_r_idx: List[int] = []
     eq_c_idx: List[int] = []
@@ -1165,6 +1209,8 @@ def _independent_cubic_equilibrium_lp(
         b_eq[r0 + 0] = -m_g * gx_u
         b_eq[r0 + 1] = -m_g * gy_u
         b_eq[r0 + 2] = -m_g * gz_u
+        if applied_wrench is not None and iid in applied_wrench:
+            b_eq[r0 : r0 + 6] -= applied_wrench[iid]
 
     ub_r_idx: List[int] = []
     ub_c_idx: List[int] = []
@@ -1281,26 +1327,34 @@ def _independent_cubic_equilibrium_lp(
     a_eq_csc = csc_matrix((np.asarray(eq_vals, dtype=np.float64), (eq_r_idx, eq_c_idx)), shape=(n_eq, n_vars))
     a_ub_csc = csc_matrix((np.asarray(ub_vals, dtype=np.float64), (ub_r_idx, ub_c_idx)), shape=(n_ub, n_vars))
     tol_ok = 2e-4 if n_vars > 1200 else 1e-5
-    lb_arr = np.asarray([0.0 if b[0] is None else float(b[0]) for b in bounds], dtype=np.float64)
+    lb_arr = np.asarray([-float("inf") if b[0] is None else float(b[0]) for b in bounds], dtype=np.float64)
     ub_arr = np.asarray([float("inf") if b[1] is None else float(b[1]) for b in bounds], dtype=np.float64)
     res = None
     if n_vars > 1200:
         import warnings
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            res = linprog(
-                c_obj,
-                A_ub=a_ub_csc,
-                b_ub=b_ub,
-                A_eq=a_eq_csc,
-                b_eq=b_eq,
-                bounds=bounds,
-                method="highs-ipm",
-                options={"run_crossover": "off", "ipm_optimality_tolerance": 1e-8},
-            )
-        if res is not None and res.x is not None:
-            x_ipm = np.asarray(res.x, dtype=np.float64)
+        # Interior point can end without a result on very large LPs. The same LP in units of 1/64 (all
+        # right-hand sides and bounds times 64) usually works, and is much faster than simplex.
+        # Either result only counts after the residual checks below on the unscaled LP.
+        for unit in (1.0, 64.0):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                res = _linprog_within_budget(
+                    c_obj,
+                    deadline_monotonic_s,
+                    A_ub=a_ub_csc,
+                    b_ub=b_ub * unit,
+                    A_eq=a_eq_csc,
+                    b_eq=b_eq * unit,
+                    bounds=bounds if unit == 1.0 else np.stack([lb_arr * unit, ub_arr * unit], axis=1),
+                    method="highs-ipm",
+                    options={"run_crossover": "off", "ipm_optimality_tolerance": 1e-8},
+                )
+            if res is None or res.x is None:
+                if res is not None and res.status == 2:
+                    break  # infeasible: simplex confirms it below
+                continue
+            x_ipm = np.asarray(res.x, dtype=np.float64) / unit
             if x_ipm.shape == (n_vars,) and np.all(np.isfinite(x_ipm)):
                 eta_ipm = float(x_ipm[eta_col])
                 eq_ipm = float(np.max(np.abs(a_eq_csc.dot(x_ipm) - b_eq))) if n_eq > 0 else 0.0
@@ -1314,11 +1368,30 @@ def _independent_cubic_equilibrium_lp(
                     and lb_ipm <= tol_ok
                     and hi_ipm <= tol_ok
                 ):
+                    if solution_sink is not None:
+                        _store(x_ipm)
                     return True, eta_ipm, eq_ipm, ub_ipm
-    if res is None or not res.success or res.x is None:
-        res = linprog(
-            c_obj, A_ub=a_ub_csc, b_ub=b_ub, A_eq=a_eq_csc, b_eq=b_eq, bounds=bounds, method="highs"
+            if unit == 1.0:
+                break  # a finished run that fails a check goes on to simplex, as before
+            res = None
+    if n_vars > 1200 and applied_wrench is not None and (res is None or not res.success or res.x is None):
+        return False, float("inf"), float("inf"), float("inf")
+
+    def _simplex() -> Any:
+        return _linprog_within_budget(
+            c_obj,
+            deadline_monotonic_s,
+            A_ub=a_ub_csc,
+            b_ub=b_ub,
+            A_eq=a_eq_csc,
+            b_eq=b_eq,
+            bounds=bounds,
+            method="highs",
+            options={} if applied_wrench is None else {"maxiter": _REGION_SIMPLEX_MAXITER},
         )
+
+    if res is None or not res.success or res.x is None:
+        res = _simplex()
     if not res.success or res.x is None:
         return False, float("inf"), float("inf"), float("inf")
 
@@ -1327,294 +1400,499 @@ def _independent_cubic_equilibrium_lp(
     eq_res = float(np.max(np.abs(a_eq_csc.dot(x_sol) - b_eq))) if n_eq > 0 else 0.0
     ub_viol = float(np.max(np.maximum(a_ub_csc.dot(x_sol) - b_ub, 0.0))) if n_ub > 0 else 0.0
     is_ok = (eta_val <= 1.0 + tol_ok) and (eq_res <= tol_ok) and (ub_viol <= tol_ok)
-    if not is_ok and n_vars > 1200 and eta_val <= 1.0 + 1e-3:
-        res_sx = linprog(
-            c_obj, A_ub=a_ub_csc, b_ub=b_ub, A_eq=a_eq_csc, b_eq=b_eq, bounds=bounds, method="highs"
-        )
+    if not is_ok and n_vars > 1200 and applied_wrench is None and eta_val <= 1.0 + 1e-3:
+        res_sx = _simplex()
         if res_sx.success and res_sx.x is not None:
             x_sol = np.asarray(res_sx.x, dtype=np.float64)
             eta_val = float(x_sol[eta_col])
             eq_res = float(np.max(np.abs(a_eq_csc.dot(x_sol) - b_eq))) if n_eq > 0 else 0.0
             ub_viol = float(np.max(np.maximum(a_ub_csc.dot(x_sol) - b_ub, 0.0))) if n_ub > 0 else 0.0
             is_ok = (eta_val <= 1.0 + tol_ok) and (eq_res <= tol_ok) and (ub_viol <= tol_ok)
+    if is_ok and solution_sink is not None:
+        _store(x_sol)
     return is_ok, eta_val, eq_res, ub_viol
 
 
-def _try_independent_plumb_prefix_witness(
+def _independent_cubic_equilibrium_lp(
     parts_dict: Dict[int, Dict[str, Any]],
-    world_boxes: Dict[int, Tuple[LDUBox, ...]],
     foundation_policy: str,
     joint_assumptions: Dict[str, float],
-    gravity_unit: Tuple[float, float, float],
+    gravity_unit: Tuple[float, float, float] = (0.0, 0.0, -1.0),
     ground_plane_z_ldu: float = 0.0,
-) -> Tuple[bool, float]:
+    solution_sink: Optional[Dict[Tuple[int, int], np.ndarray]] = None,
+    directed_ports: bool = False,
+    deadline_monotonic_s: Optional[float] = None,
+) -> Tuple[bool, float, float, float]:
     """
-    Planner-free O(N) constructive 6-DoF primal feasibility check for large (`>= 32` parts)
-    prefix steps under standard downward gravity and clutched/fixed foundation: routes every
-    non-grounded brick's exact gravity wrench `(0, 0, -m_g)` down horizontal stud/anti-stud
-    contact patches to a grounded brick and verifies `||A_eq x - b_eq||_inf == 0` and all patch
-    moment/bearing inequalities `eta <= 0.95`. Returns `(False, inf)` whenever tension, shear,
-    multi-pier load sharing, SNOT, table friction, or lateral gravity is needed, delegating
-    that step to `_independent_cubic_equilibrium_lp`.
+    Solve an independent 6-DoF rigid-body static equilibrium LP via `scipy.optimize.linprog`
+    directly from `parts_dict` (`instance_id -> {part_id, rot_id, pos, is_grounded}`) and
+    explicitly check primal equality and inequality residuals!
+    Returns `(is_stable, eta_opt, max_eq_residual_g, max_ub_violation)`.
     """
-    if gravity_unit != (0.0, 0.0, -1.0):
-        return False, float("inf")
-    gz_ref = float(ground_plane_z_ldu)
-    is_table_only = foundation_policy == "table_friction_only"
-    if is_table_only:
-        # Verify every grounded brick's own CoM lies strictly inside its own z=ground_plane_z_ldu table contact rectangle
-        for gid, ge in parts_dict.items():
-            if bool(ge["is_grounded"]):
-                gbxs = world_boxes[gid]
-                tv_g = sum(float(b.volume_ldu3) for b in gbxs)
-                g_cx = sum(0.5 * (b.xmin + b.xmax) * float(b.volume_ldu3) for b in gbxs) / max(tv_g, 1.0)
-                g_cy = sum(0.5 * (b.ymin + b.ymax) * float(b.volume_ldu3) for b in gbxs) / max(tv_g, 1.0)
-                if not any(
-                    abs(float(b.zmin) - gz_ref) <= 0.25
-                    and (b.xmin + 0.5) <= g_cx <= (b.xmax - 0.5)
-                    and (b.ymin + 0.5) <= g_cy <= (b.ymax - 0.5)
-                    for b in gbxs
-                ):
-                    return False, float("inf")
+    if not parts_dict:
+        return True, 0.0, 0.0, 0.0
+
     clutch_f = float(joint_assumptions.get("clutch_force_capacity_grams", 99.9))
     m_arm = float(joint_assumptions.get("moment_arm_capacity_ldu", 8.0))
+    mu = float(joint_assumptions.get("friction_coeff", 0.50))
 
-    # Build horizontal stud/anti-stud port map across `parts_dict`
-    port_grid: Dict[Tuple[int, int, int], List[Tuple[int, PortPolarity]]] = {}
-    for iid, e in parts_dict.items():
-        pr = get_brick_primitive(str(e["part_id"]))
-        fr = LDUFrame(int(e["rot_id"]), tuple(int(c) for c in e["pos"]))
-        for p in pr.ports:
-            if p.connector_type not in (ConnectorType.STANDARD_STUD, ConnectorType.HOLLOW_STUD):
-                continue
-            wf = fr.compose(p.local_frame)
-            if abs(wf.z_axis[2]) != 1:
-                continue
-            port_grid.setdefault(wf.pos, []).append((iid, p.polarity))
+    # Build world port table to discover mated patches independently
+    ports_by_pos: Dict[Tuple[int, int, int], List[Tuple[int, int, ConnectorType, PortPolarity, Tuple[int, int, int]]]] = {}
+    world_boxes: Dict[int, Tuple[LDUBox, ...]] = {}
+    for iid, entry in parts_dict.items():
+        prim = get_brick_primitive(str(entry["part_id"]))
+        pose = LDUFrame(int(entry["rot_id"]), tuple(int(c) for c in entry["pos"]))
+        world_boxes[iid] = tuple(b.transform(pose) for b in prim.hull_boxes)
+        for p in prim.ports:
+            wf = pose.compose(p.local_frame)
+            ports_by_pos.setdefault(wf.pos, []).append(
+                (iid, p.port_id, p.connector_type, p.polarity, wf.z_axis)
+            )
 
-    # Pair lower-to-upper horizontal patches
-    lower_neighbors: Dict[int, List[Tuple[int, List[Tuple[float, float, float]]]]] = {}
-    pair_pts: Dict[Tuple[int, int], List[Tuple[float, float, float]]] = {}
-    for wpos, plist in port_grid.items():
-        if len(plist) < 2:
-            continue
-        for i in range(len(plist)):
-            for j in range(i + 1, len(plist)):
-                ia, pa = plist[i]
-                ib, pb = plist[j]
-                if ia == ib or pa == pb:
+    # Connectivity from ground via BFS
+    adj: Dict[int, Set[int]] = {iid: set() for iid in parts_dict}
+    pair_contacts: Dict[Tuple[int, int], List[Tuple[Tuple[float, float, float], Tuple[int, int, int], ConnectorType, ConnectorType]]] = {}
+    for pos, plist in ports_by_pos.items():
+        for ia in range(len(plist)):
+            i_a, _, ct_a, pol_a, z_a = plist[ia]
+            for ib in range(ia + 1, len(plist)):
+                i_b, _, ct_b, pol_b, z_b = plist[ib]
+                if i_a == i_b:
                     continue
-                zmin_a = min(b.zmin for b in world_boxes[ia])
-                zmax_a = max(b.zmax for b in world_boxes[ia])
-                zmin_b = min(b.zmin for b in world_boxes[ib])
-                zmax_b = max(b.zmax for b in world_boxes[ib])
-                if zmax_a <= zmin_b:
-                    pair_pts.setdefault((ib, ia), []).append((float(wpos[0]), float(wpos[1]), float(wpos[2])))
-                elif zmax_b <= zmin_a:
-                    pair_pts.setdefault((ia, ib), []).append((float(wpos[0]), float(wpos[1]), float(wpos[2])))
+                n_uv = _independent_contact_normal(i_a, ct_a, pol_a, z_a, i_b, ct_b, pol_b, z_b, directed_ports)
+                if n_uv is None:
+                    continue
+                adj[i_a].add(i_b)
+                adj[i_b].add(i_a)
+                u, v = (i_a, i_b) if i_a < i_b else (i_b, i_a)
+                pair_contacts.setdefault((u, v), []).append(
+                    ((float(pos[0]), float(pos[1]), float(pos[2])), n_uv, ct_a, ct_b)
+                )
 
-    for (upper_id, lower_id), pts in pair_pts.items():
-        lower_neighbors.setdefault(upper_id, []).append((lower_id, pts))
-
-    def _try_top_down_two_pier_bearing() -> Tuple[bool, float]:
-        """Exact zero-tension top-down 1-or-2-pier bearing compression witness (`0.0` force & torque residual)."""
-        f_acc: Dict[int, float] = {}
-        wx_acc: Dict[int, float] = {}
-        wy_acc: Dict[int, float] = {}
-        for k_id, k_e in parts_dict.items():
-            m_k = float(get_brick_primitive(str(k_e["part_id"])).mass_grams)
-            kbxs = world_boxes[k_id]
-            kv = sum(float(b.volume_ldu3) for b in kbxs)
-            kcx = sum(0.5 * (b.xmin + b.xmax) * float(b.volume_ldu3) for b in kbxs) / max(kv, 1.0)
-            kcy = sum(0.5 * (b.ymin + b.ymax) * float(b.volume_ldu3) for b in kbxs) / max(kv, 1.0)
-            f_acc[k_id] = m_k
-            wx_acc[k_id] = m_k * kcx
-            wy_acc[k_id] = m_k * kcy
-
-        top_down_ids = sorted(
-            parts_dict.keys(),
-            key=lambda i: (-min(b.zmin for b in world_boxes[i]), -max(b.zmax for b in world_boxes[i]), -i),
-        )
-        max_comp_u = 0.0
-        comp_cap_per_stud = 2.5 * clutch_f
-        for u_id in top_down_ids:
-            ft = f_acc[u_id]
-            qx = wx_acc[u_id] / max(ft, 1e-12)
-            qy = wy_acc[u_id] / max(ft, 1e-12)
-            if bool(parts_dict[u_id]["is_grounded"]):
-                if is_table_only:
-                    if not any(
-                        abs(float(b.zmin) - gz_ref) <= 0.25
-                        and (b.xmin + 0.5) <= qx <= (b.xmax - 0.5)
-                        and (b.ymin + 0.5) <= qy <= (b.ymax - 0.5)
-                        for b in world_boxes[u_id]
-                    ):
-                        return False, float("inf")
-                else:
-                    ubxs = world_boxes[u_id]
-                    ux0, ux1 = min(b.xmin for b in ubxs), max(b.xmax for b in ubxs)
-                    uy0, uy1 = min(b.ymin for b in ubxs), max(b.ymax for b in ubxs)
-                    if not ((ux0 - 4.0) <= qx <= (ux1 + 4.0) and (uy0 - 4.0) <= qy <= (uy1 + 4.0)):
-                        return False, float("inf")
-                continue
-
-            cands_u = lower_neighbors.get(u_id, ())
-            if not cands_u:
-                return False, float("inf")
-            m_cap_1 = clutch_f * m_arm
-            routed_1 = False
-            for lid, pts in cands_u:
-                k_l = float(len(pts))
-                rx_l = sum(p[0] for p in pts) / k_l
-                ry_l = sum(p[1] for p in pts) / k_l
-                px0, px1 = min(p[0] for p in pts) - 7.5, max(p[0] for p in pts) + 7.5
-                py0, py1 = min(p[1] for p in pts) - 7.5, max(p[1] for p in pts) + 7.5
-                u_c = ft / max(1e-9, k_l * comp_cap_per_stud)
-                if px0 <= qx <= px1 and py0 <= qy <= py1 and u_c <= 0.90:
-                    u_eff = u_c
-                else:
-                    hbx = max(8.0, 0.5 * (max(p[0] for p in pts) - min(p[0] for p in pts)))
-                    hby = max(8.0, 0.5 * (max(p[1] for p in pts) - min(p[1] for p in pts)))
-                    u_eff = max(
-                        u_c,
-                        max(0.0, (abs(qy - ry_l) - hby) * ft) / max(1e-9, k_l * m_cap_1),
-                        max(0.0, (abs(qx - rx_l) - hbx) * ft) / max(1e-9, k_l * m_cap_1),
-                    )
-                if u_eff <= 0.85:
-                    f_acc[lid] += ft
-                    wx_acc[lid] += ft * qx
-                    wy_acc[lid] += ft * qy
-                    if u_eff > max_comp_u:
-                        max_comp_u = u_eff
-                    routed_1 = True
-                    break
-            if routed_1:
-                continue
-
-            routed_2 = False
-            n_cu = len(cands_u)
-            for ia in range(n_cu):
-                lid_a, pts_a = cands_u[ia]
-                ax = sum(p[0] for p in pts_a) / float(len(pts_a))
-                ay = sum(p[1] for p in pts_a) / float(len(pts_a))
-                for ib in range(ia + 1, n_cu):
-                    lid_b, pts_b = cands_u[ib]
-                    bx = sum(p[0] for p in pts_b) / float(len(pts_b))
-                    by = sum(p[1] for p in pts_b) / float(len(pts_b))
-                    abx, aby = bx - ax, by - ay
-                    denom = abx * abx + aby * aby
-                    if denom < 1e-6:
-                        continue
-                    t_seg = max(0.0, min(1.0, ((qx - ax) * abx + (qy - ay) * aby) / denom))
-                    proj_x = ax + t_seg * abx
-                    proj_y = ay + t_seg * aby
-                    rx_res = qx - proj_x
-                    ry_res = qy - proj_y
-                    if abs(rx_res) <= 7.5 and abs(ry_res) <= 7.5:
-                        fa = (1.0 - t_seg) * ft
-                        fb = t_seg * ft
-                        ua = fa / max(1e-9, float(len(pts_a)) * comp_cap_per_stud)
-                        ub = fb / max(1e-9, float(len(pts_b)) * comp_cap_per_stud)
-                        if max(ua, ub) <= 0.90:
-                            f_acc[lid_a] += fa
-                            wx_acc[lid_a] += fa * (ax + rx_res)
-                            wy_acc[lid_a] += fa * (ay + ry_res)
-                            f_acc[lid_b] += fb
-                            wx_acc[lid_b] += fb * (bx + rx_res)
-                            wy_acc[lid_b] += fb * (by + ry_res)
-                            max_comp_u = max(max_comp_u, ua, ub)
-                            routed_2 = True
-                            break
-                if routed_2:
-                    break
-            if not routed_2:
-                return False, float("inf")
-        return True, max_comp_u
-
-    ok_2p, u_2p = _try_top_down_two_pier_bearing()
-    if ok_2p:
-        return True, u_2p
+    grounded_ids = [iid for iid, e in parts_dict.items() if bool(e["is_grounded"])]
+    if not grounded_ids:
+        return False, float("inf"), float("inf"), float("inf")
+    vis = set(grounded_ids)
+    q = list(grounded_ids)
+    while q:
+        cur = q.pop(0)
+        for nb in adj[cur]:
+            if nb not in vis:
+                vis.add(nb)
+                q.append(nb)
+    if len(vis) < len(parts_dict):
+        return False, float("inf"), float("inf"), float("inf")
 
     non_ground = sorted(
-        (iid for iid, e in parts_dict.items() if not bool(e["is_grounded"])),
-        key=lambda iid: (min(b.zmin for b in world_boxes[iid]), iid),
+        iid
+        for iid, e in parts_dict.items()
+        if not (foundation_policy == "fixed_anchor" and bool(e["is_grounded"]))
     )
-    acc_loads: Dict[Tuple[int, int], Tuple[float, float, float]] = {}
-    peak_eta = 0.0
+    if not non_ground:
+        return True, 0.0, 0.0, 0.0
 
-    for iid in non_ground:
-        pr = get_brick_primitive(str(parts_dict[iid]["part_id"]))
-        w_g = float(pr.mass_grams)
-        bxs = world_boxes[iid]
-        tot_v = sum(float(b.volume_ldu3) for b in bxs)
-        cx = sum(0.5 * (b.xmin + b.xmax) * float(b.volume_ldu3) for b in bxs) / max(tot_v, 1.0)
-        cy = sum(0.5 * (b.ymin + b.ymax) * float(b.volume_ldu3) for b in bxs) / max(tot_v, 1.0)
+    # Add ground patches for grounded parts when foundation != fixed_anchor
+    patches: List[_PatchRow] = []
+    if foundation_policy != "fixed_anchor":
+        is_table = foundation_policy == "table_friction_only"
+        for gid in grounded_ids:
+            if is_table and abs(float(min(b.zmin for b in world_boxes[gid])) - float(ground_plane_z_ldu)) > 0.25:
+                return False, float("inf"), float("inf"), float("inf")
+            patches.append(_independent_ground_patch(gid, world_boxes[gid], is_table, clutch_f, m_arm))
 
-        cur_id = iid
-        visited = {cur_id}
-        while not bool(parts_dict[cur_id]["is_grounded"]):
-            cands = lower_neighbors.get(cur_id, ())
-            best_low: Optional[int] = None
-            best_pts: List[Tuple[float, float, float]] = []
-            best_sc: Optional[Tuple[float, float]] = None
-            for lid, pts in cands:
-                if lid in visited:
+    for (u, v), clist in sorted(pair_contacts.items()):
+        patches.append(
+            _independent_pair_patch(u, v, clist, world_boxes[u], world_boxes[v], clutch_f, m_arm)
+        )
+
+    return _solve_independent_patch_lp(
+        patches,
+        non_ground,
+        parts_dict,
+        world_boxes,
+        gravity_unit,
+        m_arm,
+        mu,
+        solution_sink=solution_sink,
+        deadline_monotonic_s=deadline_monotonic_s,
+    )
+
+
+class _IncrementalPrefixEquilibrium:
+    """
+    Carries one explicit primal solution of the prefix equilibrium LP from step to step.
+
+    Placing a part adds six rows and the columns of its own contact patches to the prefix LP; every
+    earlier row, column and capacity stays as it was. `try_extend` therefore keeps the wrenches of
+    all patches outside a small region (the new parts, what they touch and a load path to the
+    foundation) and solves only that region, with the frozen wrenches on its right-hand side. An
+    accepted region leaves a complete vector that satisfies every row of the full prefix LP:
+
+      - rows of region parts are solved and residual-checked against the frozen wrenches;
+      - rows of all other parts contain no changed column.
+
+    So an accepted vector is a feasible point of the same LP that `full_solve` optimises, with
+    `eta <= ACCEPT_ETA < 1`. `try_extend` can never reject a prefix: when no region works it returns
+    `None` and the caller falls back to `full_solve`.
+    """
+
+    ACCEPT_ETA: float = 0.98
+    BEARING_ETA: float = 0.85
+    ACCEPT_RESIDUAL: float = 1e-5
+    MAX_PENDING: int = 512
+    CHUNK: int = 8
+    WIDEN_RINGS: Tuple[int, ...] = (0, 1, 3)
+
+    def __init__(
+        self,
+        foundation_policy: str,
+        joint_assumptions: Mapping[str, float],
+        gravity_unit: Tuple[float, float, float],
+        ground_plane_z_ldu: float,
+        directed_ports: bool = False,
+        deadline_monotonic_s: Optional[float] = None,
+    ) -> None:
+        self.foundation_policy = foundation_policy
+        self.directed_ports = directed_ports
+        self.deadline_monotonic_s = deadline_monotonic_s
+        self.clutch_f = float(joint_assumptions.get("clutch_force_capacity_grams", 99.9))
+        self.m_arm = float(joint_assumptions.get("moment_arm_capacity_ldu", 8.0))
+        self.mu = float(joint_assumptions.get("friction_coeff", 0.50))
+        self.gravity_unit = gravity_unit
+        self.ground_z = float(ground_plane_z_ldu)
+        self.parts: Dict[int, Dict[str, Any]] = {}
+        self.boxes: Dict[int, Tuple[LDUBox, ...]] = {}
+        self._coms: Dict[int, Tuple[float, float, float]] = {}
+        self._ports: Dict[
+            Tuple[int, int, int], Tuple[int, List[Tuple[int, ConnectorType, PortPolarity, Tuple[int, int, int]]]]
+        ] = {}
+        self._rows: Dict[Tuple[int, int], _PatchRow] = {}
+        self._weight: Dict[Tuple[int, int], int] = {}
+        # (upper, lower) -> (x, y, half span x, half span y, moment capacity) of each horizontal patch row
+        self._bearing: Dict[Tuple[int, int], Tuple[float, float, float, float, float]] = {}
+        self._below: Dict[int, List[int]] = {}
+        self._keys_of: Dict[int, List[Tuple[int, int]]] = {}
+        self._nbrs: Dict[int, Set[int]] = {}
+        self._hop: Dict[int, int] = {}
+        self._off_table = False
+        self._x: Dict[Tuple[int, int], np.ndarray] = {}
+        self._pending: List[int] = []
+        self._eta = 0.0
+        self.has_base = False
+
+    @property
+    def needs_base(self) -> bool:
+        """True when `try_extend` cannot start until the next accepted `full_solve`."""
+        return not self.has_base or len(self._pending) > self.MAX_PENDING
+
+    def _is_fixed(self, iid: int) -> bool:
+        return self.foundation_policy == "fixed_anchor" and bool(self.parts[iid]["is_grounded"])
+
+    def observe(self, iid: int, entry: Dict[str, Any], bxs: Tuple[LDUBox, ...]) -> None:
+        """Register one placed part and the contact patches it forms with the parts already present."""
+        self.parts[iid] = entry
+        self.boxes[iid] = bxs
+        tot_v = sum(b.volume_ldu3 for b in bxs)
+        self._coms[iid] = (
+            float(sum(0.5 * (b.xmin + b.xmax) * b.volume_ldu3 for b in bxs) / max(tot_v, 1)),
+            float(sum(0.5 * (b.ymin + b.ymax) * b.volume_ldu3 for b in bxs) / max(tot_v, 1)),
+            float(sum(0.5 * (b.zmin + b.zmax) * b.volume_ldu3 for b in bxs) / max(tot_v, 1)),
+        )
+        self._keys_of[iid] = []
+        self._nbrs[iid] = set()
+        self._below[iid] = []
+        pose = LDUFrame(int(entry["rot_id"]), tuple(int(c) for c in entry["pos"]))
+        found: Dict[int, List[Tuple[Tuple[int, int, int], _PortContact]]] = {}
+        for p in get_brick_primitive(str(entry["part_id"])).ports:
+            wf = pose.compose(p.local_frame)
+            rank, plist = self._ports.setdefault(wf.pos, (len(self._ports), []))
+            pt = (float(wf.pos[0]), float(wf.pos[1]), float(wf.pos[2]))
+            for k_o, (o_iid, o_ct, o_pol, o_z) in enumerate(plist):
+                if o_iid == iid:
                     continue
-                x0, x1 = min(pt[0] for pt in pts) - 10.0, max(pt[0] for pt in pts) + 10.0
-                y0, y1 = min(pt[1] for pt in pts) - 10.0, max(pt[1] for pt in pts) + 10.0
-                dx = max(x0 - cx, 0.0, cx - x1)
-                dy = max(y0 - cy, 0.0, cy - y1)
-                rx_c = sum(pt[0] for pt in pts) / float(len(pts))
-                ry_c = sum(pt[1] for pt in pts) / float(len(pts))
-                sc_c = (round(dx * dx + dy * dy, 6), round((cx - rx_c) ** 2 + (cy - ry_c) ** 2, 6))
-                if best_sc is None or sc_c < best_sc:
-                    best_sc = sc_c
-                    best_low = lid
-                    best_pts = pts
-            if best_low is None:
-                return False, float("inf")
-
-            pkey = (min(cur_id, best_low), max(cur_id, best_low))
-            k_p = float(len(best_pts))
-            rx = sum(pt[0] for pt in best_pts) / k_p
-            ry = sum(pt[1] for pt in best_pts) / k_p
-            p_dc, p_mx, p_my = acc_loads.get(pkey, (0.0, 0.0, 0.0))
-            ndc = p_dc + w_g
-            nmx = p_mx + (cy - ry) * w_g
-            nmy = p_my - (cx - rx) * w_g
-
-            bxs_u = world_boxes[pkey[0]]
-            bxs_v = world_boxes[pkey[1]]
-            ou0 = max(min(b.xmin for b in bxs_u) - rx, min(b.xmin for b in bxs_v) - rx)
-            ou1 = min(max(b.xmax for b in bxs_u) - rx, max(b.xmax for b in bxs_v) - rx)
-            ov0 = max(min(b.ymin for b in bxs_u) - ry, min(b.ymin for b in bxs_v) - ry)
-            ov1 = min(max(b.ymax for b in bxs_u) - ry, max(b.ymax for b in bxs_v) - ry)
-            hbu = max(min(abs(ou0), abs(ou1)) if ou0 < 0.0 < ou1 else 0.0, m_arm)
-            hbv = max(min(abs(ov0), abs(ov1)) if ov0 < 0.0 < ov1 else 0.0, m_arm)
-            cap_m = k_p * clutch_f * m_arm
-            eta_p = max(
-                0.0,
-                (abs(nmx) - hbv * ndc) / max(cap_m, 1e-9),
-                (abs(nmy) - hbu * ndc) / max(cap_m, 1e-9),
+                n_uv = _independent_contact_normal(
+                    o_iid, o_ct, o_pol, o_z, iid, p.connector_type, p.polarity, wf.z_axis, self.directed_ports
+                )
+                if n_uv is not None:
+                    found.setdefault(o_iid, []).append(
+                        ((rank, k_o, len(plist)), (pt, n_uv, o_ct, p.connector_type))
+                    )
+            plist.append((iid, p.connector_type, p.polarity, wf.z_axis))
+        grounded = bool(entry["is_grounded"])
+        if grounded and self.foundation_policy != "fixed_anchor":
+            is_table = self.foundation_policy == "table_friction_only"
+            if is_table and abs(float(min(b.zmin for b in bxs)) - self.ground_z) > 0.25:
+                self._off_table = True
+            self._rows[(-1, iid)] = _independent_ground_patch(iid, bxs, is_table, self.clutch_f, self.m_arm)
+            self._keys_of[iid].append((-1, iid))
+            self._index_bearing((-1, iid))
+        for o_iid, ranked in found.items():
+            # Same contact order as a from-scratch build, so the patch row is identical
+            ranked.sort(key=lambda it: it[0])
+            clist = [it[1] for it in ranked]
+            u, v = (o_iid, iid) if o_iid < iid else (iid, o_iid)
+            self._rows[(u, v)] = _independent_pair_patch(
+                u, v, clist, self.boxes[u], self.boxes[v], self.clutch_f, self.m_arm
             )
-            if eta_p > 0.95:
-                return False, float("inf")
-            if eta_p > peak_eta:
-                peak_eta = eta_p
-            acc_loads[pkey] = (ndc, nmx, nmy)
-            visited.add(best_low)
-            cur_id = best_low
+            self._weight[(u, v)] = len(clist)
+            self._index_bearing((u, v))
+            self._keys_of[u].append((u, v))
+            self._keys_of[v].append((u, v))
+            self._nbrs[iid].add(o_iid)
+            self._nbrs[o_iid].add(iid)
+        # Hop distance to the foundation (parts without an entry are not connected to it)
+        best = 0 if grounded else min((self._hop[nb] + 1 for nb in self._nbrs[iid] if nb in self._hop), default=-1)
+        if best >= 0:
+            self._hop[iid] = best
+            queue = [iid]
+            while queue:
+                nxt: List[int] = []
+                for cur in queue:
+                    for nb in self._nbrs[cur]:
+                        if self._hop.get(nb, 1 << 30) > self._hop[cur] + 1:
+                            self._hop[nb] = self._hop[cur] + 1
+                            nxt.append(nb)
+                queue = nxt
+        self._pending.append(iid)
 
-        if is_table_only:
-            if not any(
-                abs(float(b.zmin) - gz_ref) <= 0.25
-                and (b.xmin + 1.0) <= cx <= (b.xmax - 1.0)
-                and (b.ymin + 1.0) <= cy <= (b.ymax - 1.0)
-                for b in world_boxes[cur_id]
-            ):
-                return False, float("inf")
+    def _index_bearing(self, key: Tuple[int, int]) -> None:
+        """Keep the numbers of a patch row that a vertical load needs, if the patch is horizontal."""
+        u, v, r_p, n_v, t1_v, _, _, _, hb_u, hb_v, _ = self._rows[key]
+        if abs(float(n_v[2])) != 1.0:
+            return
+        # Compression pushes `v` along +n, so the part pushed upwards is the upper one
+        upper, lower = (v, u) if float(n_v[2]) > 0.0 else (u, v)
+        # A load off centre along t1 turns about t2 and is resisted by the half span along t1
+        hx, hy = (float(hb_u), float(hb_v)) if abs(float(t1_v[0])) == 1.0 else (float(hb_v), float(hb_u))
+        cap_m = 0.0 if (u < 0 and self.foundation_policy == "table_friction_only") else (
+            float(self._rows[key][6]) * self.m_arm
+        )
+        self._bearing[(upper, lower)] = (float(r_p[0]), float(r_p[1]), hx, hy, cap_m)
+        if u >= 0:
+            self._below[upper].append(lower)
 
-    return True, peak_eta
+    def bearing_utilization(self, upper: int, lower: int, load_g: float, qx: float, qy: float) -> float:
+        """
+        `eta` that the patch row needs for a pure compression `load_g` at `(qx, qy)`; `inf` without such a
+        row. Zero means that the load never uses up capacity: it relaxes the row of any other load.
+        `lower` is -1 for the foundation patch.
+        """
+        row = self._bearing.get((upper, lower))
+        if row is None:
+            return float("inf")
+        rx, ry, hx, hy, cap_m = row
+        excess = max(abs(qx - rx) - hx, abs(qy - ry) - hy) * load_g
+        if excess <= 0.0:
+            return 0.0
+        return excess / cap_m if cap_m > 0.0 else float("inf")
+
+    def bearing_witness(self) -> bool:
+        """
+        O(N) top-down feasibility check: every part passes all the weight it carries straight down through
+        one stud patch, or through two.
+
+        On `True` the loads are a feasible point of the prefix LP: each patch is loaded once by a pure
+        compression at a known point, and that load satisfies its patch row (`bearing_utilization`), the
+        foundation patch included. `False` says nothing about the prefix.
+        """
+        if self.gravity_unit != (0.0, 0.0, -1.0) or self._off_table:
+            return False
+        load: Dict[int, List[float]] = {}
+        for iid, entry in self.parts.items():
+            m_g = float(get_brick_primitive(str(entry["part_id"])).mass_grams)
+            load[iid] = [m_g, m_g * self._coms[iid][0], m_g * self._coms[iid][1]]
+        z_lo = {iid: min(b.zmin for b in bxs) for iid, bxs in self.boxes.items()}
+        z_hi = {iid: max(b.zmax for b in bxs) for iid, bxs in self.boxes.items()}
+
+        def _pass_on(lower: int, f: float, x: float, y: float) -> None:
+            acc = load[lower]
+            acc[0] += f
+            acc[1] += f * x
+            acc[2] += f * y
+
+        for uid in sorted(self.parts, key=lambda i: (-z_hi[i], -z_lo[i], -i)):
+            f = max(load[uid][0], 1e-12)
+            qx, qy = load[uid][1] / f, load[uid][2] / f
+            if bool(self.parts[uid]["is_grounded"]):
+                if not self._is_fixed(uid) and self.bearing_utilization(uid, -1, f, qx, qy) > self.BEARING_ETA:
+                    return False
+                continue
+            # A part that reaches below the top of its support may be visited after it
+            lows = [lid for lid in self._below[uid] if z_hi[lid] <= z_lo[uid]]
+            single = next(
+                (lid for lid in lows if self.bearing_utilization(uid, lid, f, qx, qy) <= self.BEARING_ETA), None
+            )
+            if single is not None:
+                _pass_on(single, f, qx, qy)
+                continue
+            pair = self._bearing_pair(uid, lows, f, qx, qy)
+            if pair is None:
+                return False
+            for lid, f_l, x_l, y_l in pair:
+                _pass_on(lid, f_l, x_l, y_l)
+        return True
+
+    def _bearing_pair(
+        self, uid: int, lows: Sequence[int], f: float, qx: float, qy: float
+    ) -> Optional[Tuple[Tuple[int, float, float, float], Tuple[int, float, float, float]]]:
+        """Split a load at `(qx, qy)` over two supports of `uid` without changing its resultant."""
+        for i_a, la in enumerate(lows):
+            ax, ay = self._bearing[(uid, la)][:2]
+            for lb in lows[i_a + 1 :]:
+                bx, by = self._bearing[(uid, lb)][:2]
+                abx, aby = bx - ax, by - ay
+                denom = abx * abx + aby * aby
+                if denom < 1e-6:
+                    continue
+                t_s = max(0.0, min(1.0, ((qx - ax) * abx + (qy - ay) * aby) / denom))
+                dx, dy = qx - (ax + t_s * abx), qy - (ay + t_s * aby)
+                fa, fb = (1.0 - t_s) * f, t_s * f
+                if (
+                    self.bearing_utilization(uid, la, fa, ax + dx, ay + dy) <= self.BEARING_ETA
+                    and self.bearing_utilization(uid, lb, fb, bx + dx, by + dy) <= self.BEARING_ETA
+                ):
+                    return (la, fa, ax + dx, ay + dy), (lb, fb, bx + dx, by + dy)
+        return None
+
+    def _wrench(self, key: Tuple[int, int], iid: int) -> List[float]:
+        """Force and moment about the CoM that patch `key` currently applies to part `iid`."""
+        u, _, r_p, n_v, t1_v, t2_v = self._rows[key][:6]
+        fc, ft, fu, fv, tu, tv, tn = (float(c) for c in self._x[key])
+        sg = -1.0 if iid == u else 1.0
+        f = [sg * ((fc - ft) * float(n_v[a]) + fu * float(t1_v[a]) + fv * float(t2_v[a])) for a in range(3)]
+        t = [sg * (tu * float(t1_v[a]) + tv * float(t2_v[a]) + tn * float(n_v[a])) for a in range(3)]
+        com = self._coms[iid]
+        dx, dy, dz = float(r_p[0]) - com[0], float(r_p[1]) - com[1], float(r_p[2]) - com[2]
+        return [
+            f[0],
+            f[1],
+            f[2],
+            dy * f[2] - dz * f[1] + t[0],
+            dz * f[0] - dx * f[2] + t[1],
+            dx * f[1] - dy * f[0] + t[2],
+        ]
+
+    def full_solve(self) -> Tuple[bool, float, float, float]:
+        """Solve the complete prefix LP; on success its solution becomes the new base."""
+        bad = (False, float("inf"), float("inf"), float("inf"))
+        if not self.parts:
+            return True, 0.0, 0.0, 0.0
+        self.has_base = False
+        if len(self._hop) < len(self.parts) or self._off_table:
+            return bad
+        rows_of = sorted(iid for iid in self.parts if not self._is_fixed(iid))
+        if not rows_of:
+            return True, 0.0, 0.0, 0.0
+        patches = [self._rows[(-1, iid)] for iid in self.parts if (-1, iid) in self._rows]
+        patches += [self._rows[k] for k in sorted(self._rows) if k[0] >= 0]
+        sink: Dict[Tuple[int, int], np.ndarray] = {}
+        res = _solve_independent_patch_lp(
+            patches,
+            rows_of,
+            self.parts,
+            self.boxes,
+            self.gravity_unit,
+            self.m_arm,
+            self.mu,
+            solution_sink=sink,
+            deadline_monotonic_s=self.deadline_monotonic_s,
+        )
+        if res[0]:
+            self._x = sink
+            self._eta = float(res[1])
+            self._pending = []
+            self.has_base = True
+        return res
+
+    def _region(self, chunk: Sequence[int], allowed: Set[int], rings: int) -> Optional[Set[int]]:
+        """New parts, their neighbours, and shortest load paths to the foundation, grown by `rings`."""
+        region = set(chunk)
+        starts = list(chunk)
+        for iid in chunk:
+            touching = [nb for nb in self._nbrs[iid] if nb in allowed]
+            region.update(touching)
+            if rings > 0:
+                starts.extend(sorted(touching))
+        for start in starts:
+            cur = start
+            while self._hop[cur] > 0:
+                cx, cy, _ = self._coms[cur]
+                down = [nb for nb in self._nbrs[cur] if nb in allowed and self._hop[nb] < self._hop[cur]]
+                if not down:
+                    return None
+                cur = min(
+                    down,
+                    key=lambda nb: (
+                        nb not in region,
+                        (self._coms[nb][0] - cx) ** 2 + (self._coms[nb][1] - cy) ** 2,
+                        nb,
+                    ),
+                )
+                region.add(cur)
+        for _ in range(rings):
+            region |= {nb for iid in region for nb in self._nbrs[iid] if nb in allowed}
+        return region
+
+    def try_extend(self) -> Optional[Tuple[float, float, float]]:
+        """
+        Extend the base solution over all pending parts, or return `None`. The result is `eta` of the
+        complete solution and the worst equality residual and bound violation of the regions solved here.
+        """
+        if (
+            self.needs_base
+            or self._off_table
+            or len(self._hop) < len(self.parts)
+        ):
+            return None
+        worst = [self._eta, 0.0, 0.0]
+        while self._pending:
+            chunk = self._pending[: self.CHUNK]
+            later = set(self._pending[self.CHUNK :])
+            allowed = {iid for iid in self.parts if iid not in later} if later else set(self.parts)
+            prev_region: Optional[Set[int]] = None
+            for rings in self.WIDEN_RINGS:
+                region = self._region(chunk, allowed, rings)
+                if region is None:
+                    return None
+                if region == prev_region:
+                    continue
+                prev_region = region
+                if self._solve_region(region, worst):
+                    break
+            else:
+                return None
+            self._pending = self._pending[self.CHUNK :]
+            self._eta = worst[0]
+        return worst[0], worst[1], worst[2]
+
+    def _solve_region(self, region: Set[int], worst: List[float]) -> bool:
+        keys = {k for iid in region for k in self._keys_of[iid] if k[0] < 0 or (k[0] in region and k[1] in region)}
+        rows_of = sorted(iid for iid in region if not self._is_fixed(iid))
+        if not rows_of or not keys:
+            return False
+        applied: Dict[int, np.ndarray] = {}
+        for iid in rows_of:
+            frozen = [self._wrench(k, iid) for k in self._keys_of[iid] if k not in keys and k in self._x]
+            if frozen:
+                applied[iid] = np.sum(np.asarray(frozen, dtype=np.float64), axis=0)
+        sink: Dict[Tuple[int, int], np.ndarray] = {}
+        ok, eta, eq_r, ub_v = _solve_independent_patch_lp(
+            [self._rows[k] for k in sorted(keys)],
+            rows_of,
+            self.parts,
+            self.boxes,
+            self.gravity_unit,
+            self.m_arm,
+            self.mu,
+            applied_wrench=applied,
+            solution_sink=sink,
+            deadline_monotonic_s=self.deadline_monotonic_s,
+        )
+        if not ok or eta > self.ACCEPT_ETA or eq_r > self.ACCEPT_RESIDUAL or ub_v > self.ACCEPT_RESIDUAL:
+            return False
+        self._x.update(sink)
+        worst[0], worst[1], worst[2] = max(worst[0], eta), max(worst[1], eq_r), max(worst[2], ub_v)
+        return True
 
 
 def _boxes_have_continuous_half_ray_corridor(
@@ -1661,6 +1939,64 @@ def _boxes_have_continuous_half_ray_corridor(
     ):
         return True
     return False
+
+
+class _ReplayBoxTable:
+    """
+    World boxes of all parts placed so far as one integer array. `collides` and `has_corridor` evaluate the
+    same inequalities as `LDUBox.intersects` and `_boxes_have_continuous_half_ray_corridor`, for all
+    placed boxes at once.
+    """
+
+    def __init__(self) -> None:
+        self._rows = np.empty((256, 6), dtype=np.int64)
+        self._n = 0
+
+    def add(self, boxes: Sequence[LDUBox]) -> None:
+        need = self._n + len(boxes)
+        if need > self._rows.shape[0]:
+            grown = np.empty((2 * need, 6), dtype=np.int64)
+            grown[: self._n] = self._rows[: self._n]
+            self._rows = grown
+        for b in boxes:
+            self._rows[self._n] = (b.xmin, b.ymin, b.zmin, b.xmax, b.ymax, b.zmax)
+            self._n += 1
+
+    def rebuild(self, sim_boxes: Mapping[int, Sequence[LDUBox]]) -> None:
+        self._n = 0
+        for boxes in sim_boxes.values():
+            self.add(boxes)
+
+    def collides(self, new_boxes: Sequence[LDUBox]) -> bool:
+        lo, hi = self._rows[: self._n, :3], self._rows[: self._n, 3:]
+        return any(
+            bool(
+                np.any(
+                    np.all(
+                        np.maximum(lo, (nb.xmin, nb.ymin, nb.zmin)) < np.minimum(hi, (nb.xmax, nb.ymax, nb.zmax)),
+                        axis=1,
+                    )
+                )
+            )
+            for nb in new_boxes
+        )
+
+    def has_corridor(self, new_boxes: Sequence[LDUBox]) -> bool:
+        if not new_boxes or self._n == 0:
+            return True
+        lo, hi = self._rows[: self._n, :3], self._rows[: self._n, 3:]
+        blocked = np.zeros((3, 2), dtype=bool)
+        for nb in new_boxes:
+            before_hi = np.asarray((nb.xmin, nb.ymin, nb.zmin), dtype=np.int64) < hi
+            after_lo = np.asarray((nb.xmax, nb.ymax, nb.zmax), dtype=np.int64) > lo
+            overlap = before_hi & after_lo
+            for ax in range(3):
+                lateral = overlap[:, (ax + 1) % 3] & overlap[:, (ax + 2) % 3]
+                blocked[ax, 0] |= bool(np.any(lateral & before_hi[:, ax]))
+                blocked[ax, 1] |= bool(np.any(lateral & after_lo[:, ax]))
+            if blocked.all():
+                return False
+        return True
 
 
 def _swept_obb_hits_half_ray(
@@ -1740,6 +2076,7 @@ def _independent_continuous_se3_equilibrium_lp(
     gravity_unit: Tuple[float, float, float] = (0.0, 0.0, -1.0),
     lateral_accel_xy: Tuple[float, float] = (0.0, 0.0),
     ground_plane_z_ldu: float = 0.0,
+    deadline_monotonic_s: Optional[float] = None,
 ) -> Tuple[bool, float, float, float, List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
     """
     Completely standalone `scipy.optimize.linprog` 6-DoF static equilibrium solver for continuous
@@ -2098,7 +2435,16 @@ def _independent_continuous_se3_equilibrium_lp(
     c_obj[eta_col] = 1.0
     c_obj[:eta_col] = 1e-7
 
-    res = linprog(c_obj, A_ub=a_ub_csc, b_ub=b_ub, A_eq=a_eq_csc, b_eq=b_eq, bounds=bounds_list, method="highs")
+    res = _linprog_within_budget(
+        c_obj,
+        deadline_monotonic_s,
+        A_ub=a_ub_csc,
+        b_ub=b_ub,
+        A_eq=a_eq_csc,
+        b_eq=b_eq,
+        bounds=bounds_list,
+        method="highs",
+    )
     if not res.success or res.x is None:
         return False, float("inf"), float("inf"), float("inf"), discovered_pairs
     sol = np.asarray(res.x, dtype=np.float64)
@@ -2175,6 +2521,9 @@ class VerificationObligations:
     trusted_custom_catalog_sha256: Optional[str] = None
     resource_limits: Optional[VerifierResourceLimits] = None
     expected_ground_plane_z_ldu: Optional[float] = 0.0
+    # A certificate chooses its schema itself, and schemas up to `1.1.1` replay corrected parts with their old,
+    # partly wrong records. Such parts are always reported; set this to `False` to refuse them as well.
+    accept_superseded_part_data: bool = True
 
 
 def build_relying_party_obligations(
@@ -2195,6 +2544,7 @@ def build_relying_party_obligations(
     mechanics_profile: Optional[MechanicsVerificationProfile] = None,
     resource_limits: Optional[VerifierResourceLimits] = None,
     trusted_custom_catalog_sha256: Optional[str] = None,
+    accept_superseded_part_data: bool = True,
 ) -> VerificationObligations:
     """
     Construct explicit `"assembly_and_target"` (or `"assembly_only"`) `VerificationObligations`
@@ -2250,6 +2600,7 @@ def build_relying_party_obligations(
         expected_ground_plane_z_ldu=(
             float(ground_plane_z_ldu) if ground_plane_z_ldu is not None else None
         ),
+        accept_superseded_part_data=bool(accept_superseded_part_data),
     )
 
 
@@ -2278,6 +2629,8 @@ class IndependentVerificationReport:
     measured_target_iou: Optional[float] = None
     inventory_status: str = "unchecked_absent"
     mechanics_profile_sha256: str = ""
+    # Corrected parts that were replayed with their old records because the certificate has an old schema
+    superseded_part_data: Tuple[str, ...] = ()
 
 
 def _compute_mechanics_profile_sha256(
@@ -2377,7 +2730,20 @@ def verify_certificate_independently(
     """
     obl = obligations if obligations is not None else VerificationObligations()
     try:
-        return _verify_certificate_independently_impl(artifact, obl)
+        legacy = artifact.schema_version in LEGACY_PART_DATA_SCHEMAS
+        with legacy_part_data(legacy):
+            report = _verify_certificate_independently_impl(artifact, obl)
+        superseded = _corrected_parts_in(artifact.placed_parts, artifact.execution_operations) if legacy else ()
+        if not superseded:
+            return report
+        if obl.accept_superseded_part_data:
+            return replace(report, superseded_part_data=superseded)
+        return replace(
+            report,
+            verified=False,
+            superseded_part_data=superseded,
+            failure_reasons=report.failure_reasons + (f"superseded_part_data:{','.join(superseded)}",),
+        )
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
@@ -2517,7 +2883,10 @@ def _verify_certificate_independently_impl(
 
             if COMPILED_LDRAW_CATALOG.is_available:
                 pinned_rel_sha = PINNED_RELEASE_CATALOG_SHA256_BY_SCHEMA.get(eff_schema_for_sha)
-                if pinned_rel_sha is not None and not hmac.compare_digest(expected_sha, pinned_rel_sha):
+                if pinned_rel_sha is None:
+                    cat_ok = False
+                    reasons.append(f"no_pinned_release_catalog:{eff_schema_for_sha}")
+                elif not hmac.compare_digest(expected_sha, pinned_rel_sha):
                     cat_ok = False
                     reasons.append("local_catalog_differs_from_pinned_release")
     except ValueError as exc_cat:
@@ -2899,31 +3268,34 @@ def _verify_certificate_independently_impl(
         cur_grav = (0.0, 0.0, -1.0)
         next_tmp_id = 100000
         prev_prefix_stable = True
+        # Older certificates keep the rule under which they were issued
+        directed_ports = artifact.schema_version not in LEGACY_PART_DATA_SCHEMAS
 
         def _boxes_of(p_entry: Dict[str, Any]) -> Tuple[LDUBox, ...]:
             pr = get_brick_primitive(str(p_entry["part_id"]))
             fr = LDUFrame(int(p_entry["rot_id"]), tuple(int(c) for c in p_entry["pos"]))
             return tuple(b.transform(fr) for b in pr.hull_boxes)
 
-        def _has_corridor(new_boxes: Sequence[LDUBox]) -> bool:
-            existing_boxes = [b for bxs_e in sim_boxes.values() for b in bxs_e]
-            return _boxes_have_continuous_half_ray_corridor(new_boxes, existing_boxes)
+        box_table = _ReplayBoxTable()
 
-        def _collides_with_sim(new_boxes: Sequence[LDUBox]) -> bool:
-            return any(
-                nb.intersects(eb)
-                for bxs_e in sim_boxes.values()
-                for eb in bxs_e
-                for nb in new_boxes
-            )
-
-        m_arm_v = float(eff_joint_assumptions.get("moment_arm_capacity_ldu", 8.0))
         is_table_fp = eff_foundation_policy == "table_friction_only"
         inc_port_grid: Dict[Tuple[int, int, int], List[Tuple[int, PortPolarity]]] = {}
         inc_lower_nbrs: Dict[int, Dict[int, List[Tuple[float, float, float]]]] = {}
         bearing_prefix_fails = 0
 
+        def _new_prefix_equilibrium() -> _IncrementalPrefixEquilibrium:
+            fresh = _IncrementalPrefixEquilibrium(
+                eff_foundation_policy, eff_joint_assumptions, cur_grav, eff_ground_z, directed_ports, t_deadline
+            )
+            for iid_f, pe_f in sim_parts.items():
+                fresh.observe(iid_f, pe_f, sim_boxes[iid_f])
+            return fresh
+
+        prefix_eq = _new_prefix_equilibrium()
+
         def _register_inc_part(p_iid: int, p_entry: Dict[str, Any], p_bxs: Tuple[LDUBox, ...]) -> None:
+            if obl.require_prefix_mechanics:
+                prefix_eq.observe(p_iid, p_entry, p_bxs)
             pr_i = get_brick_primitive(str(p_entry["part_id"]))
             fr_i = LDUFrame(int(p_entry["rot_id"]), tuple(int(c) for c in p_entry["pos"]))
             zmin_i = min(b.zmin for b in p_bxs)
@@ -2974,18 +3346,10 @@ def _verify_certificate_independently_impl(
             gy1 = float(max(b.ymax for b in gbxs))
             return (gx0 + 0.25) <= qx <= (gx1 - 0.25) and (gy0 + 0.25) <= qy <= (gy1 - 0.25)
 
-        def _patch_kernel_ok(u_iid: int, l_iid: int, pts: List[Tuple[float, float, float]], qx: float, qy: float) -> bool:
-            rx_p = sum(p[0] for p in pts) / float(len(pts))
-            ry_p = sum(p[1] for p in pts) / float(len(pts))
-            ubxs = sim_boxes[u_iid]
-            lbxs = sim_boxes[l_iid]
-            ox0 = float(max(min(b.xmin for b in ubxs), min(b.xmin for b in lbxs)))
-            ox1 = float(min(max(b.xmax for b in ubxs), max(b.xmax for b in lbxs)))
-            oy0 = float(max(min(b.ymin for b in ubxs), min(b.ymin for b in lbxs)))
-            oy1 = float(min(max(b.ymax for b in ubxs), max(b.ymax for b in lbxs)))
-            hb_x = max(min(rx_p - ox0, ox1 - rx_p) if ox0 < rx_p < ox1 else 0.0, m_arm_v)
-            hb_y = max(min(ry_p - oy0, oy1 - ry_p) if oy0 < ry_p < oy1 else 0.0, m_arm_v)
-            return abs(qx - rx_p) <= (hb_x - 0.25) and abs(qy - ry_p) <= (hb_y - 0.25)
+        def _patch_kernel_ok(u_iid: int, l_iid: int, qx: float, qy: float) -> bool:
+            """A load here relaxes the LP row of this patch, whatever the patch already carries."""
+            row = prefix_eq._bearing.get((u_iid, l_iid))
+            return row is not None and abs(qx - row[0]) <= row[2] - 0.25 and abs(qy - row[1]) <= row[3] - 0.25
 
         def _greedy_single_interior_ray(cur_u: int, qx: float, qy: float, vis_init: Set[int]) -> bool:
             vis_s = set(vis_init)
@@ -3004,8 +3368,8 @@ def _verify_certificate_independently_impl(
                     )
                 )
                 picked = None
-                for lid_s, pts_s in cands_s:
-                    if not _patch_kernel_ok(cur_u, lid_s, pts_s, qx, qy):
+                for lid_s, _ in cands_s:
+                    if not _patch_kernel_ok(cur_u, lid_s, qx, qy):
                         continue
                     if bool(sim_parts[lid_s].get("is_grounded", False)):
                         if _ground_ray_ok(lid_s, qx, qy):
@@ -3062,9 +3426,9 @@ def _verify_certificate_independently_impl(
                                 continue
                             qax, qay = ax + rx_r, ay + ry_r
                             qbx, qby = bx + rx_r, by + ry_r
-                            if not _patch_kernel_ok(cur_u, la, pa_pts, qax, qay):
+                            if not _patch_kernel_ok(cur_u, la, qax, qay):
                                 continue
-                            if not _patch_kernel_ok(cur_u, lb, pb_pts, qbx, qby):
+                            if not _patch_kernel_ok(cur_u, lb, qbx, qby):
                                 continue
                             ok_a = (
                                 _ground_ray_ok(la, qax, qay)
@@ -3081,8 +3445,8 @@ def _verify_certificate_independently_impl(
                             if ok_b:
                                 return True
                 nxt_single = None
-                for lid, pts in cands:
-                    if not _patch_kernel_ok(cur_u, lid, pts, qx, qy):
+                for lid, _ in cands:
+                    if not _patch_kernel_ok(cur_u, lid, qx, qy):
                         continue
                     if not bool(sim_parts[lid].get("is_grounded", False)):
                         nxt_single = lid
@@ -3146,15 +3510,16 @@ def _verify_certificate_independently_impl(
                         reasons.append(f"missing_trace_part_spec:{iid}")
                         break
                     bxs_pe = _boxes_of(pe)
-                    if _collides_with_sim(bxs_pe):
+                    if box_table.collides(bxs_pe):
                         csg_ok = False
                         prefix_ok = False
                         reasons.append(f"trace_step_collision:{iid}")
                         break
-                    if obl.require_monotone_insertion and not _has_corridor(bxs_pe):
+                    if obl.require_monotone_insertion and not box_table.has_corridor(bxs_pe):
                         ins_ok = False
                     sim_parts[iid] = pe
                     sim_boxes[iid] = bxs_pe
+                    box_table.add(bxs_pe)
                     _register_inc_part(iid, pe, bxs_pe)
                     added_only_grounded = bool(pe.get("is_grounded", False))
                     just_placed_iid = iid
@@ -3174,6 +3539,9 @@ def _verify_certificate_independently_impl(
                         loc_sim_parts: Dict[int, Dict[str, Any]] = {}
                         loc_sim_boxes: Dict[int, Tuple[LDUBox, ...]] = {}
                         loc_prev_stable = True
+                        loc_eq = _IncrementalPrefixEquilibrium(
+                            "clutched_baseplate", eff_joint_assumptions, (0.0, 0.0, -1.0), 0.0, directed_ports, t_deadline
+                        )
                         for idx_sub, s_op in enumerate(sub_ops):
                             if str(s_op.get("op_type", "")) != "PLACE_PART":
                                 prefix_ok = False
@@ -3211,23 +3579,18 @@ def _verify_certificate_independently_impl(
                             loc_sim_parts[s_iid] = s_pe
                             loc_sim_boxes[s_iid] = s_bxs
                             if obl.require_prefix_mechanics:
+                                loc_eq.observe(s_iid, s_pe, s_bxs)
                                 if bool(s_pe["is_grounded"]) and loc_prev_stable:
                                     continue
-                                if len(loc_sim_parts) >= 20:
-                                    p_ok_l, _ = _try_independent_plumb_prefix_witness(
-                                        loc_sim_parts,
-                                        loc_sim_boxes,
-                                        "clutched_baseplate",
-                                        eff_joint_assumptions,
-                                        (0.0, 0.0, -1.0),
-                                    )
-                                    if p_ok_l:
-                                        loc_prev_stable = True
-                                        continue
+                                if len(loc_sim_parts) >= 20 and loc_eq.bearing_witness():
+                                    loc_prev_stable = True
+                                    continue
                                 sub_st_ok, _, sub_eq_r, sub_ub_v = _independent_cubic_equilibrium_lp(
                                     loc_sim_parts,
                                     "clutched_baseplate",
                                     eff_joint_assumptions,
+                                    directed_ports=directed_ports,
+                                    deadline_monotonic_s=t_deadline,
                                 )
                                 max_eq_r = max(max_eq_r, sub_eq_r)
                                 max_ub_v = max(max_ub_v, sub_ub_v)
@@ -3275,18 +3638,19 @@ def _verify_certificate_independently_impl(
                     grp_boxes: List[LDUBox] = []
                     for iid_g in exp_sub_iids:
                         grp_boxes.extend(_boxes_of(parts_by_id[iid_g]))
-                    if _collides_with_sim(grp_boxes):
+                    if box_table.collides(grp_boxes):
                         csg_ok = False
                         prefix_ok = False
                         reasons.append("trace_subassembly_collision")
                         break
-                    if obl.require_monotone_insertion and not _has_corridor(grp_boxes):
+                    if obl.require_monotone_insertion and not box_table.has_corridor(grp_boxes):
                         ins_ok = False
                     for iid_g in exp_sub_iids:
                         pe_g = dict(parts_by_id[iid_g])
                         bxs_g = _boxes_of(pe_g)
                         sim_parts[iid_g] = pe_g
                         sim_boxes[iid_g] = bxs_g
+                        box_table.add(bxs_g)
                         _register_inc_part(iid_g, pe_g, bxs_g)
                 elif op_t == "ADD_TEMP_SUPPORT":
                     tag_t = str(op.get("temp_support_tag", "")).strip()
@@ -3306,13 +3670,14 @@ def _verify_certificate_independently_impl(
                         "is_grounded": bool(op.get("is_grounded", False)),
                     }
                     bxs_t = _boxes_of(pe_t)
-                    if _collides_with_sim(bxs_t):
+                    if box_table.collides(bxs_t):
                         csg_ok = False
                         prefix_ok = False
                         reasons.append(f"temp_support_collision:{tag_t}")
                         break
                     sim_parts[tid] = pe_t
                     sim_boxes[tid] = bxs_t
+                    box_table.add(bxs_t)
                     _register_inc_part(tid, pe_t, bxs_t)
                 elif op_t == "REMOVE_TEMP_SUPPORT":
                     tag_rem = str(op.get("temp_support_tag", "")).strip()
@@ -3324,13 +3689,17 @@ def _verify_certificate_independently_impl(
                     _unregister_inc_part(tid_rem)
                     sim_parts.pop(tid_rem, None)
                     sim_boxes.pop(tid_rem, None)
+                    box_table.rebuild(sim_boxes)
+                    prefix_eq = _new_prefix_equilibrium()
                 elif op_t == "REORIENT_ASSEMBLY":
                     gu = op.get("gravity_unit", [0.0, 0.0, -1.0])
-                    if len(gu) != 3 or math.sqrt(sum(float(x) * float(x) for x in gu)) < 1e-6:
+                    unit = _unit_direction(gu)
+                    if unit is None:
                         prefix_ok = False
                         reasons.append("invalid_reorient_gravity")
                         break
-                    cur_grav = (float(gu[0]), float(gu[1]), float(gu[2]))
+                    cur_grav = unit
+                    prefix_eq = _new_prefix_equilibrium()
                 else:
                     prefix_ok = False
                     reasons.append(f"unknown_op_type:{op_t}")
@@ -3343,7 +3712,9 @@ def _verify_certificate_independently_impl(
                             tv_j = sum(float(b.volume_ldu3) for b in bxs_j)
                             j_cx = sum(0.5 * (b.xmin + b.xmax) * float(b.volume_ldu3) for b in bxs_j) / max(tv_j, 1.0)
                             j_cy = sum(0.5 * (b.ymin + b.ymax) * float(b.volume_ldu3) for b in bxs_j) / max(tv_j, 1.0)
-                            if not is_table_fp or _ground_ray_ok(just_placed_iid, j_cx, j_cy):
+                            if not is_table_fp or (
+                                not prefix_eq._off_table and _ground_ray_ok(just_placed_iid, j_cx, j_cy)
+                            ):
                                 continue
                         elif just_placed_iid is not None and len(sim_parts) >= 12:
                             bxs_j = sim_boxes[just_placed_iid]
@@ -3352,27 +3723,23 @@ def _verify_certificate_independently_impl(
                             j_cy = sum(0.5 * (b.ymin + b.ymax) * float(b.volume_ldu3) for b in bxs_j) / max(tv_j, 1.0)
                             if _can_extend_prefix_interior_ray(just_placed_iid, j_cx, j_cy, 3):
                                 continue
-                    if len(sim_parts) >= 24 and bearing_prefix_fails < 8:
-                        plumb_ok, _ = _try_independent_plumb_prefix_witness(
-                            sim_parts,
-                            sim_boxes,
-                            eff_foundation_policy,
-                            eff_joint_assumptions,
-                            cur_grav,
-                            ground_plane_z_ldu=eff_ground_z,
-                        )
-                        if plumb_ok:
-                            bearing_prefix_fails = 0
+                    if len(sim_parts) >= 24:
+                        ext = prefix_eq.try_extend()
+                        if ext is not None:
+                            max_eq_r = max(max_eq_r, ext[1])
+                            max_ub_v = max(max_ub_v, ext[2])
                             prev_prefix_stable = True
                             continue
-                        bearing_prefix_fails += 1
-                    st_step, _, eq_r_s, ub_v_s = _independent_cubic_equilibrium_lp(
-                        sim_parts,
-                        eff_foundation_policy,
-                        eff_joint_assumptions,
-                        gravity_unit=cur_grav,
-                        ground_plane_z_ldu=eff_ground_z,
-                    )
+                    if len(sim_parts) >= 24 and bearing_prefix_fails < 8:
+                        if prefix_eq.bearing_witness():
+                            bearing_prefix_fails = 0
+                            if len(sim_parts) < 48 or not prefix_eq.needs_base:
+                                prev_prefix_stable = True
+                                continue
+                            # Solve the complete LP once: `try_extend` then continues from its solution
+                        else:
+                            bearing_prefix_fails += 1
+                    st_step, _, eq_r_s, ub_v_s = prefix_eq.full_solve()
                     max_eq_r = max(max_eq_r, eq_r_s)
                     max_ub_v = max(max_ub_v, ub_v_s)
                     if not st_step:
@@ -3410,6 +3777,8 @@ def _verify_certificate_independently_impl(
                 eff_foundation_policy,
                 eff_joint_assumptions,
                 ground_plane_z_ldu=eff_ground_z,
+                directed_ports=directed_ports,
+                deadline_monotonic_s=t_deadline,
             )
             max_eq_r = max(max_eq_r, eq_r_f)
             max_ub_v = max(max_ub_v, ub_v_f)
@@ -3591,11 +3960,12 @@ def _verify_certificate_independently_impl(
                         sim_c_obbs[sid] = obbs_all[sid]
                 elif op_tc == "REORIENT_ASSEMBLY":
                     gu_c = op_c.get("gravity_unit", [0.0, 0.0, -1.0])
-                    if len(gu_c) != 3 or math.sqrt(sum(float(x) * float(x) for x in gu_c)) < 1e-6:
+                    unit_c = _unit_direction(gu_c)
+                    if unit_c is None:
                         prefix_ok = False
                         reasons.append("invalid_reorient_gravity")
                         break
-                    cur_grav_c = (float(gu_c[0]), float(gu_c[1]), float(gu_c[2]))
+                    cur_grav_c = unit_c
                 else:
                     prefix_ok = False
                     reasons.append(f"unknown_op_type:{op_tc}")
@@ -3611,6 +3981,7 @@ def _verify_certificate_independently_impl(
                         eff_joint_assumptions,
                         gravity_unit=cur_grav_c,
                         ground_plane_z_ldu=eff_ground_z,
+                        deadline_monotonic_s=t_deadline,
                     )
                     max_eq_r = max(max_eq_r, eq_rc)
                     max_ub_v = max(max_ub_v, ub_vc)
@@ -3653,6 +4024,7 @@ def _verify_certificate_independently_impl(
                 eff_foundation_policy,
                 eff_joint_assumptions,
                 ground_plane_z_ldu=eff_ground_z,
+                deadline_monotonic_s=t_deadline,
             )
             max_eq_r = max(max_eq_r, eq_rf)
             max_ub_v = max(max_ub_v, ub_vf)
@@ -3670,6 +4042,7 @@ def _verify_certificate_independently_impl(
                         eff_joint_assumptions,
                         lateral_accel_xy=(lx, ly),
                         ground_plane_z_ldu=eff_ground_z,
+                        deadline_monotonic_s=t_deadline,
                     )
                     if not lat_ok:
                         static_ok = False
@@ -3944,6 +4317,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=32 * 1024 * 1024,
         help="Maximum allowed certificate JSON file size in bytes (default: 32 MiB)",
     )
+    parser.add_argument(
+        "--refuse-superseded-part-data",
+        action="store_true",
+        help="Refuse a certificate of an old schema that contains a part whose records were corrected later",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -4012,6 +4390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         require_explicit_inventory_spec=bool(args.require_explicit_inventory),
         resource_limits=VerifierResourceLimits(max_json_bytes=int(args.max_json_bytes)),
         expected_ground_plane_z_ldu=exp_gz_cli,
+        accept_superseded_part_data=not args.refuse_superseded_part_data,
     )
     rep = verify_certificate_json_file(args.artifact_json, obligations=cli_obl)
     print(json.dumps(asdict(rep), indent=2))

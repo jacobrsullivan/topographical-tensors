@@ -53,6 +53,7 @@ from topo_brick.kernel.kernel_contracts import (
     _get_peak_rss_mb,
     parse_external_record_specs,
 )
+from topo_brick.kernel.part_variety import validate_part_color_mode, validate_surface_part_variety
 from topo_brick.representation.interface_fields import SparseTiledTargetField, TargetShapeBoxes
 
 
@@ -98,6 +99,8 @@ class RealizeRequestSpec:
     ground_plane_z_ldu: float = 0.0
     vertex_region_labels: Optional[np.ndarray] = None
     open_color_palette_mode: str = "solid_54_default"
+    surface_part_variety: str = "reward_variety"
+    part_color_mode: str = "mean"
     symmetry_plane_axis: Optional[str] = None
     symmetry_plane_coord_ldu: Optional[float] = None
 
@@ -122,6 +125,8 @@ ROUTE_CONSUMED_OPTIONS: Dict[str, Tuple[str, ...]] = {
         "ground_plane_z_ldu",
         "deadline_monotonic_s",
         "open_color_palette_mode",
+        "surface_part_variety",
+        "part_color_mode",
         "vertex_region_labels",
         "symmetry_plane_axis",
         "symmetry_plane_coord_ldu",
@@ -148,6 +153,8 @@ ROUTE_CONSUMED_OPTIONS: Dict[str, Tuple[str, ...]] = {
         "ground_plane_z_ldu",
         "deadline_monotonic_s",
         "open_color_palette_mode",
+        "surface_part_variety",
+        "part_color_mode",
         "vertex_region_labels",
         "symmetry_plane_axis",
         "symmetry_plane_coord_ldu",
@@ -380,6 +387,14 @@ def compute_route_option_accounting(
         (
             "open_color_palette_mode",
             req.open_color_palette_mode != "solid_54_default",
+            is_sculpt_or_comp
+            and req.colored_inventory is None
+            and (has_matching_vcols_sculpt or has_node_vcols_comp),
+        ),
+        ("surface_part_variety", req.surface_part_variety != "reward_variety", is_sculpt_or_comp),
+        (
+            "part_color_mode",
+            req.part_color_mode != "mean",
             is_sculpt_or_comp
             and req.colored_inventory is None
             and (has_matching_vcols_sculpt or has_node_vcols_comp),
@@ -656,6 +671,8 @@ def execute_resolved_realize(
     ground_plane_z_ldu = req.ground_plane_z_ldu
     vertex_region_labels = req.vertex_region_labels
     open_color_palette_mode = req.open_color_palette_mode
+    surface_part_variety = validate_surface_part_variety(req.surface_part_variety)
+    part_color_mode = validate_part_color_mode(req.part_color_mode)
     symmetry_plane_axis = req.symmetry_plane_axis
     symmetry_plane_coord_ldu = req.symmetry_plane_coord_ldu
     t0 = time.perf_counter()
@@ -910,6 +927,8 @@ def execute_resolved_realize(
             ground_plane_z_ldu=ground_plane_z_ldu,
             world_forbidden_support_boxes=forbidden_support_boxes,
             open_color_palette_mode=open_color_palette_mode,
+            surface_part_variety=surface_part_variety,
+            part_color_mode=part_color_mode,
             verts_ldu=verts_ldu,
             vertex_colors_rgb=vertex_colors_rgb,
             vertex_region_labels=vertex_region_labels,
@@ -983,6 +1002,8 @@ def execute_resolved_realize(
                 ground_plane_z_ldu=ground_plane_z_ldu,
                 vertex_region_labels=vertex_region_labels,
                 open_color_palette_mode=open_color_palette_mode,
+                surface_part_variety=surface_part_variety,
+                part_color_mode=part_color_mode,
                 symmetry_plane_axis=symmetry_plane_axis,
                 symmetry_plane_coord_ldu=symmetry_plane_coord_ldu,
             )

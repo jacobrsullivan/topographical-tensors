@@ -1,5 +1,5 @@
 """
-Curated Consumer API Surface for `topo_brick` (`v5.4.1`, `Phase 15–16.1`).
+Curated Consumer API Surface for `topo_brick` (`v5.5.0`, `Phase 15–17`).
 
 This module exposes the supported ~45-symbol downstream consumer interface for deterministic
 3D digital brick synthesis, repair, action-grammar constraint, non-certificate design

@@ -23,6 +23,7 @@ from topo_brick.interface.catalog_retrieval_index import (
 from topo_brick.interface.ldu_frames import LDUBox, LDUFrame
 from topo_brick.interface.port_manifold import AssemblyState, _get_anchor_templates
 from topo_brick.kernel.insertion_corridors import check_monotone_insertion_corridor
+from topo_brick.kernel.part_variety import make_repetition_preference
 from topo_brick.kernel.sculpted_primitives import _fast_upward_stud_templates
 from topo_brick.kernel.sculpted_stages.commit_session import SculptedLiveSession
 
@@ -41,6 +42,9 @@ class SculpturalSkinAndPruneStage:
         deadline_monotonic_s = sess.deadline_monotonic_s
         ground_plane_z_ldu = sess.ground_plane_z_ldu
         _max_waves = sess.max_waves
+        repetition = make_repetition_preference(sess.surface_part_variety, sess.prep)
+        # Equal scores go to the less used mold by default, to the more used one with `prefer_repetition`
+        use_sign = 1 if repetition is None else -1
 
         is_thin_regime = sess.core_plan.is_thin_regime
         layer_phase = sess.core_plan.layer_phase
@@ -276,8 +280,18 @@ class SculpturalSkinAndPruneStage:
                                 and cls_s in ("CURVED_SLOPE", "XY_WEDGE_ROUND", "THIN_PANEL", "SNOT_ANCHOR")
                                 else 0.0
                             )
+                            if repetition is not None:
+                                eps = (1.5e-5 if cls_s in SCULPTURAL_TAXONOMY_CLASSES else 0.0) + repetition.score(
+                                    sess.build_mold_counts.get(pid_s, 0),
+                                    3.0e-5
+                                    if cls_s in ("CURVED_SLOPE", "XY_WEDGE_ROUND", "THIN_PANEL", "SNOT_ANCHOR")
+                                    else 0.0,
+                                    1.5e-5,
+                                    6,
+                                    repetition.is_visible(wbs_t),
+                                )
                             ground_cands.append((d_iou + eps, pid_s, LDUFrame(rid_t, pos_g), is_comp_s))
-            ground_cands.sort(key=lambda x: (-x[0], sess.build_mold_counts.get(x[1], 0), x[1], x[2].rot_id, x[2].pos))
+            ground_cands.sort(key=lambda x: (-x[0], use_sign * sess.build_mold_counts.get(x[1], 0), x[1], x[2].rot_id, x[2].pos))
             for _, pid_g, pose_g, _ in ground_cands:
                 d_now = _eval_fast_pose_delta_iou(
                     pid_g, pose_g.rot_id, pose_g.pos[0], pose_g.pos[1], pose_g.pos[2], require_ground_z0=True
@@ -383,6 +397,10 @@ class SculpturalSkinAndPruneStage:
                                 "SMOOTH_TILE",
                             ):
                                 eps += 3.5e-5
+                            if repetition is not None:
+                                eps = repetition.score(
+                                    sess.build_mold_counts.get(pid_s, 0), 3.5e-5, 2.0e-5, 10, repetition.is_visible(wbs_t)
+                                )
                             if cls_s in ("CURVED_SLOPE", "XY_WEDGE_ROUND", "INVERTED_SLOPE", "ARCH", "STEEP_SLOPE", "THIN_PANEL"):
                                 eps += 2.0e-5
                             elif cls_s == "PLANAR_SLOPE":
@@ -416,9 +434,16 @@ class SculpturalSkinAndPruneStage:
                             if sess.state.check_boxes_collision(wbs_t):
                                 continue
                             ov_first_b = 3.5e-5 if sess.build_mold_counts.get(pid_s, 0) == 0 else 0.0
+                            ov_score = (
+                                d_iou + 3.0e-5 + ov_first_b - 2.0e-5 * float(min(10, sess.build_mold_counts.get(pid_s, 0)))
+                            )
+                            if repetition is not None:
+                                ov_score = d_iou + 3.0e-5 + repetition.score(
+                                    sess.build_mold_counts.get(pid_s, 0), 3.5e-5, 2.0e-5, 10, repetition.is_visible(wbs_t)
+                                )
                             scored_single.append(
                                 (
-                                    d_iou + 3.0e-5 + ov_first_b - 2.0e-5 * float(min(10, sess.build_mold_counts.get(pid_s, 0))),
+                                    ov_score,
                                     pid_s,
                                     LDUFrame(rid_t, pos_w),
                                     is_comp_s,
@@ -445,9 +470,14 @@ class SculpturalSkinAndPruneStage:
                             )
                             if sess.state.check_boxes_collision(wbs_t):
                                 continue
+                            side_score = d_iou + 8.0e-4 - 4.0e-5 * float(min(10, sess.build_mold_counts.get(pid_s, 0)))
+                            if repetition is not None:
+                                side_score = d_iou + 8.0e-4 + repetition.score(
+                                    sess.build_mold_counts.get(pid_s, 0), 0.0, 4.0e-5, 10, repetition.is_visible(wbs_t)
+                                )
                             scored_single.append(
                                 (
-                                    d_iou + 8.0e-4 - 4.0e-5 * float(min(10, sess.build_mold_counts.get(pid_s, 0))),
+                                    side_score,
                                     pid_s,
                                     LDUFrame(rid_t, pos_w),
                                     is_comp_s,
@@ -530,7 +560,7 @@ class SculpturalSkinAndPruneStage:
                                     if d_pair > 1.5e-4:
                                         c_first_b = (
                                             3.5e-5
-                                            if sess.build_mold_counts.get(cap_pid, 0) == 0
+                                            if (sess.build_mold_counts.get(cap_pid, 0) == 0) == (repetition is None)
                                             and cls_cap in ("CURVED_SLOPE", "XY_WEDGE_ROUND", "THIN_PANEL", "SNOT_ANCHOR")
                                             else 0.0
                                         )
@@ -607,7 +637,11 @@ class SculpturalSkinAndPruneStage:
                                                 wbs_a + wbs_k, enforce_min_precision=(not is_thin_regime)
                                             )
                                             if d_pair > 2.5e-4:
-                                                anc_first_b = 2.2e-4 if sess.build_mold_counts.get(anc_pid, 0) == 0 else 0.0
+                                                anc_first_b = (
+                                                    2.2e-4
+                                                    if (sess.build_mold_counts.get(anc_pid, 0) == 0) == (repetition is None)
+                                                    else 0.0
+                                                )
                                                 micro_pairs.append(
                                                     (d_pair + 1.5e-4 + anc_first_b, anc_pid, af_w, sk_pid, LDUFrame(rid_k, pos_k), is_g_s)
                                                 )
@@ -631,7 +665,7 @@ class SculpturalSkinAndPruneStage:
                     if added_mp >= 56:
                         break
             unified_actions.sort(
-                key=lambda x: (-x[0], x[1], sess.build_mold_counts.get(x[2], 0), x[2], x[3].rot_id, x[3].pos)
+                key=lambda x: (-x[0], x[1], use_sign * sess.build_mold_counts.get(x[2], 0), x[2], x[3].rot_id, x[3].pos)
             )
 
             committed_in_wave = 0

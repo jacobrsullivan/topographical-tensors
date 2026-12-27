@@ -41,6 +41,7 @@ class SubStudEquilibriumResult:
     equilibrium_residual_n: float
     per_brick_utilization: Tuple[float, ...]
     solve_time_ms: float
+    budget_exceeded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +108,7 @@ class CalibratedSubStudPolygonValidator:
         self,
         bricks: Sequence[Tuple[int, int, int, int, int, float]],
         enable_side_wall_press: bool = True,
+        deadline_monotonic_s: Optional[float] = None,
     ) -> SubStudEquilibriumResult:
         """
         Evaluate a list of cuboid bricks `(x0, y0, z0, hx, wy, mass_kg)` on the integer unit
@@ -331,7 +333,7 @@ class CalibratedSubStudPolygonValidator:
         )
         b_ub = np.zeros(n_ub, dtype=np.float64)
 
-        ok, sol, _msg = _solve_lp_highspy_or_scipy(
+        ok, sol, msg = _solve_lp_highspy_or_scipy(
             c_obj=c_obj,
             a_eq_csc=a_eq_csc,
             b_eq=b_eq,
@@ -339,6 +341,7 @@ class CalibratedSubStudPolygonValidator:
             b_ub=b_ub,
             var_lb=var_lb,
             var_ub=var_ub,
+            deadline_monotonic_s=deadline_monotonic_s,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if not ok or sol is None:
@@ -348,6 +351,7 @@ class CalibratedSubStudPolygonValidator:
                 equilibrium_residual_n=float("inf"),
                 per_brick_utilization=tuple(float("inf") for _ in range(n_bricks)),
                 solve_time_ms=elapsed_ms,
+                budget_exceeded=(msg == "BUDGET_EXCEEDED"),
             )
 
         eq_res = float(
@@ -388,7 +392,9 @@ class CalibratedSubStudPolygonValidator:
             solve_time_ms=elapsed_ms,
         )
 
-    def evaluate_assembly_state(self, state: AssemblyState) -> SubStudEquilibriumResult:
+    def evaluate_assembly_state(
+        self, state: AssemblyState, deadline_monotonic_s: Optional[float] = None
+    ) -> SubStudEquilibriumResult:
         """
         Evaluate an `AssemblyState` composed of rectangular cubic bricks using the calibrated
         sub-stud contact-polygon LP.
@@ -417,7 +423,7 @@ class CalibratedSubStudPolygonValidator:
             hx = max(1, (bx1 - bx0) // 20)
             wy = max(1, (by1 - by0) // 20)
             grid_bricks.append((gx, gy, gz, hx, wy, float(prim.mass_grams) / 1000.0))
-        return self.evaluate_grid_bricks(grid_bricks)
+        return self.evaluate_grid_bricks(grid_bricks, deadline_monotonic_s=deadline_monotonic_s)
 
 
 def load_physical_validation_assets() -> Dict[str, Any]:

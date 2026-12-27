@@ -53,7 +53,7 @@ jobs:
           (cd /tmp && PYTHONPATH="" /tmp/ci_wheel_venv/bin/python -c "import sys, topo_brick; assert 'torch' not in sys.modules; print(topo_brick.SET_10698_COLORED_INVENTORY.total_pieces())")
           rm -rf /tmp/ci_wheel_venv dist/
 
-      - name: Run Phase 13 security & Phase 15–16.1 architecture hardening audits (standard & python -O)
+      - name: Run Phase 13 security & Phase 15–17 architecture hardening audits (standard & python -O)
         env:
           STOCKFISH_PATH: /usr/games/stockfish
           OMP_NUM_THREADS: "1"
@@ -62,8 +62,8 @@ jobs:
           VECLIB_MAXIMUM_THREADS: "1"
           NUMEXPR_NUM_THREADS: "1"
         run: |
-          pytest -v tests/test_p13_security_hardening_audit.py tests/test_topo_brick/test_p15_refactor_equivalence.py tests/test_topo_brick/test_p15_architecture_and_policy_audit.py tests/test_topo_brick/test_p16_v2_assessment_remediation_audit.py tests/test_topo_brick/test_p16_1_closure_audit.py
-          python -O -m pytest -v tests/test_p13_security_hardening_audit.py tests/test_topo_brick/test_p15_architecture_and_policy_audit.py tests/test_topo_brick/test_p16_v2_assessment_remediation_audit.py tests/test_topo_brick/test_p16_1_closure_audit.py
+          pytest -v tests/test_p13_security_hardening_audit.py tests/test_topo_brick/test_p15_refactor_equivalence.py tests/test_topo_brick/test_p15_architecture_and_policy_audit.py tests/test_topo_brick/test_p16_v2_assessment_remediation_audit.py tests/test_topo_brick/test_p16_1_closure_audit.py tests/test_topo_brick/test_p17_visual_appeal_kernel.py
+          python -O -m pytest -v tests/test_p13_security_hardening_audit.py tests/test_topo_brick/test_p15_architecture_and_policy_audit.py tests/test_topo_brick/test_p16_v2_assessment_remediation_audit.py tests/test_topo_brick/test_p16_1_closure_audit.py tests/test_topo_brick/test_p17_visual_appeal_kernel.py
 
       - name: Run topo_chess unit & compliance test suite
         env:

@@ -546,7 +546,7 @@ def test_p16_1_04_compositional_partial_and_full_forbidden_volume_carving() -> N
 
 
 def test_p16_1_05_portal_fast_path_invariants_and_uncoloured_summary_none() -> None:
-    """Closure test for Residual Table Items: fast-path invariants, None colour summary, and v5.4.1 metadata."""
+    """Closure test for Residual Table Items: fast-path invariants, None colour summary, and release metadata."""
     kernel = tb.TopoBrickKernel()
 
     # 5A. End-to-end portal bridge fast-path build + standalone invariant tamper checks
@@ -675,9 +675,10 @@ def test_p16_1_05_portal_fast_path_invariants_and_uncoloured_summary_none() -> N
     _check(isinstance(res_comp_col.open_catalog_diagnostics.mean_color_delta_e00, float))
     _check(isinstance(res_comp_col.open_catalog_diagnostics.visible_skin_mean_delta_e00, float))
 
-    # 5C. v5.4.1 version parity & Schema 1.1.1 retention
+    # 5C. Version parity (`>= 5.4.1`) & Schema 1.1.1 retention
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     cff_txt = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    _check(pyproj["project"]["version"] == "5.4.1" == tb.__version__)
-    _check("version: 5.4.1" in cff_txt)
+    version = pyproj["project"]["version"]
+    _check(version == tb.__version__ and tuple(int(n) for n in version.split(".")) >= (5, 4, 1))
+    _check(f"\nversion: {version}\n" in cff_txt)
     _check(CERTIFICATE_SCHEMA_VERSION == "1.1.1")
